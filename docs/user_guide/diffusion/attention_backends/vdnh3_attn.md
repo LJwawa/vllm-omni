@@ -67,6 +67,34 @@ The checkpoint is a DMD student distilled at 8 steps with H3's default video
 and audio flow shifts of 12 and 3 and the Euler sampler. Requests with a
 different step count, shift, or sampler are rejected.
 
+## Ascend window attention
+
+The Ascend implementation uses BF16, one packed request per DiT forward,
+tensor parallelism, and a resident DiT. Use an Ascend runtime with
+`torch_npu` and the VDN frontend from [FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
+with its matching 910B operator payload. Laser and Eagle also require
+MindIE-SD with the corresponding custom operators.
+
+Use the same command as above with `--enforce-eager`. Replace the backend
+flag with this DiT-specific configuration for the Flash Attention baseline:
+
+```bash
+--diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"flash_attn"}}}'
+```
+
+| Provider | Window calculation |
+| --- | --- |
+| `flash_attn` | `torch_npu.npu_fusion_attention` over all legal keys in each window |
+| `laser` | MindIE-SD Laser over the same keys, with scoped KV reuse and bounded overflow recovery. This is the Ascend default |
+| `eagle_bsa` | MindIE-SD Eagle over legal keys in TND layout. `vdn_npu_sparsity` defaults to 0. Set it to 0.8 in the DiT configuration to evaluate block selection |
+
+The explicit combination of `--task-type ref2va`, the official VDN adapter,
+and `VDNH3_ATTN` loads the FL2VA-trained adapter into the native Ref2VA
+transformer as an experimental transfer. Reference images, videos and audio
+retain their native conditioning path. Only the target video is windowed.
+CPU regression tests exercise the window and provider contracts. Ascend
+generation quality and performance still require device validation.
+
 ## Window layout
 
 The packed DiT sequence is `[text | conditions | audio | video | padding]`.

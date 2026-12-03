@@ -176,7 +176,7 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     supports_paged_kv: bool = False
     supports_piecewise_spans: bool = False
-    supported_platforms = ("cuda",)
+    supported_platforms = ("cuda", "npu")
 
     @classmethod
     def supports_multi_doc_packed_varlen(cls, kv_cache_dtype: str | None = None) -> bool:
@@ -185,6 +185,9 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
+        if current_omni_platform.is_npu():
+            # The concrete NPU provider is selected from the DiT AttentionSpec.
+            return
         if not current_omni_platform.supports_diffusion_dense_flash_attention():
             raise ImportError(
                 "VDNH3_ATTN runs its window as dense FlashAttention calls; FlashAttention is not available"
@@ -205,6 +208,59 @@ class VDNAttentionBackend(FlashAttentionBackend):
 
 
 class VDNAttentionImpl(FlashAttentionImpl):
+    _supported_kv_cache_dtypes = {"cuda": FlashAttentionImpl._supported_kv_cache_dtypes["cuda"]}
+
+    def __init__(self, *args, backend_kwargs: dict | None = None, **kwargs) -> None:
+        options = dict(backend_kwargs or {})
+        provider = options.pop("vdn_npu_provider", None)
+        sparsity = options.pop("vdn_npu_sparsity", None)
+        if (provider is not None or sparsity is not None) and not current_omni_platform.is_npu():
+            raise ValueError("vdn_npu_provider and vdn_npu_sparsity require an Ascend NPU")
+        super().__init__(*args, backend_kwargs=options or None, **kwargs)
+        self._vdn_npu_provider = provider or "laser"
+        self._vdn_npu_sparsity = float(sparsity or 0.0)
+
+    def forward_npu(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        extra = attn_metadata.extra if attn_metadata is not None else {}
+        window = extra.get("vdn_window")
+        if window is None:
+            return super().forward_npu(query, key, value, attn_metadata)
+        if (
+            self.causal
+            or attn_metadata.attn_mask is not None
+            or attn_metadata.full_attn_spans is not None
+            or extra.get("kv_cache_dtype") not in (None, "auto", "float")
+            or extra.get("valid_kv_length", window.used) != window.used
+        ):
+            raise ValueError("VDNH3_ATTN on NPU requires the non-causal VDN window with unquantized packed Q/K/V")
+
+        from vllm_omni.diffusion.attention.backends.vdnh3_npu import vdn_window_attention_npu
+
+        logger.info_once(
+            "VDNH3_ATTN NPU provider=%s sparsity=%g frames=%d tokens/frame=%d used=%d",
+            self._vdn_npu_provider,
+            self._vdn_npu_sparsity,
+            window.num_frames,
+            window.tokens_per_frame,
+            window.used,
+        )
+        return vdn_window_attention_npu(
+            query,
+            key,
+            value,
+            window,
+            provider=self._vdn_npu_provider,
+            softmax_scale=self.softmax_scale,
+            laser_input_scale=float(extra.get("laser_input_scale") or 1.0),
+            sparsity=self._vdn_npu_sparsity,
+        )
+
     def _dense(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
         # With no metadata the parent runs one plain flash_attn_func call.
         return super().forward_cuda(query, key, value)

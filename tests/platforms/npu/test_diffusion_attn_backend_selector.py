@@ -32,6 +32,7 @@ _BACKEND_NAMES = (
     "FLASH_ATTN_3_HUB",
     "TORCH_SDPA",
     "RAINFUSION_ATTN",
+    "VDNH3_ATTN",
 )
 
 
@@ -92,6 +93,8 @@ class _FakeOmniPlatform:
 def _load_platform_module(monkeypatch: pytest.MonkeyPatch):
     """Load vllm_omni/platforms/npu/platform.py with fake dependencies."""
     _install_fake_module(monkeypatch, "vllm")
+    _install_fake_module(monkeypatch, "vllm.config", VllmConfig=object)
+    _install_fake_module(monkeypatch, "vllm.v1.kv_cache_interface", FullAttentionSpec=object)
     _install_fake_module(
         monkeypatch,
         "vllm.logger",
@@ -162,6 +165,7 @@ def mindiesd_tracker(monkeypatch: pytest.MonkeyPatch):
         ("FLASH_ATTN_HUB", True),
         ("FLASH_ATTN_3_HUB", True),
         ("RAINFUSION_ATTN", True),
+        ("VDNH3_ATTN", True),
         # Backends that never reach mindiesd must not trigger the import.
         ("TORCH_SDPA", False),
     ],

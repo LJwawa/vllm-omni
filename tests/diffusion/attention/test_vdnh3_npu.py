@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from vllm_omni.diffusion.attention.backends import vdnh3_npu
+from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+
+
+def _reference(q, k, v, window, scale):
+    rows = torch.arange(window.used)
+    frame = (rows - window.video_start) // window.tokens_per_frame
+    global_rows = (rows < window.video_start) | (rows >= window.video_end)
+    group = frame // max(1, window.chunk)
+    mask = (group[:, None] - group[None, :]).abs() <= window.radius
+    mask |= global_rows[:, None] | global_rows[None, :]
+    for anchor in window.dense_row_frames:
+        mask |= frame[:, None] == anchor
+    for anchor in window.dense_column_frames:
+        mask |= frame[None, :] == anchor
+    inputs = [x[:, : window.used].transpose(1, 2).float() for x in (q, k, v)]
+    out = torch.zeros_like(q)
+    out[:, : window.used] = F.scaled_dot_product_attention(*inputs, attn_mask=mask, scale=scale).transpose(1, 2)
+    return out
+
+
+def _eagle(query, key, value, **kwargs):
+    assert kwargs["q_input_layout"] == kwargs["kv_input_layout"] == "TND"
+    assert kwargs["actual_seq_lengths"] == [len(query)]
+    assert kwargs["actual_seq_lengths_kv"] == [len(key)]
+    assert query.is_contiguous() and key.is_contiguous() and value.is_contiguous()
+    mask = kwargs["block_sparse_mask"]
+    assert mask.dtype == torch.int8 and mask.shape[:2] == (1, query.shape[1])
+    qb, kb = kwargs["block_shape"]
+    mask = mask.bool().repeat_interleave(qb, -2).repeat_interleave(kb, -1)[0, :, : len(query), : len(key)]
+    q, k, v = (x.transpose(0, 1).float() for x in (query, key, value))
+    out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=kwargs["scale_value"])
+    return out.transpose(0, 1).to(query.dtype), None
+
+
+def _laser(query, key, value, **kwargs):
+    assert kwargs["input_layout"] == "BNSD"
+    assert query.size(-2) % 256 == key.size(-2) % 256 == 0
+    assert query.size(-1) == key.size(-1) == value.size(-1) == 128
+    assert query.is_contiguous() and key.is_contiguous() and value.is_contiguous()
+    assert value.dtype == torch.float16 and torch.isfinite(value).all()
+    padding = kwargs["pre_tokens"]
+    used = key.size(-2) if padding == 2**31 - 1 else key.size(-2) - padding
+    out = F.scaled_dot_product_attention(
+        query.float(), key[:, :, :used].float(), value[:, :, :used].float(), scale=kwargs["scale_value"]
+    )
+    return None, out.to(query.dtype)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("provider", ["eagle_bsa", "laser"])
+@pytest.mark.parametrize("anchors", ["none", "rows", "columns", "both"])
+def test_exact_window_with_global_audio_ref_and_mixed_tail_blocks(monkeypatch, provider, anchors):
+    window = VDNLayout(
+        used=37,
+        text_len=2,
+        video_start=5,
+        num_frames=7,
+        frame_height=1,
+        frame_width=4,
+        chunk=2,
+        radius=0,
+        anchor_frames=anchors,
+    )
+    rng = torch.Generator().manual_seed(0)
+    q, k, v = [torch.randn(1, 41, 2, 128, generator=rng).bfloat16() for _ in range(3)]
+    ops = SimpleNamespace(eagle_block_sparse_attention=_eagle, laser_attention=_laser)
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: ops)
+    result = vdnh3_npu.vdn_window_attention_npu(
+        q, k, v, window, provider=provider, softmax_scale=0.07, sparsity=0, laser_input_scale=4
+    )
+    torch.testing.assert_close(result, _reference(q, k, v, window, 0.07), rtol=0.01, atol=0.005)
+
+
+@pytest.mark.cpu
+def test_eagle_rfv3_protects_globals_anchor_and_local_keys_and_prunes(monkeypatch):
+    # Each frame and both global segments occupy one aligned block. At frame 4
+    # the highest-scoring block is frame 6; the remaining kept blocks have
+    # structural protection even though their scores are lower.
+    block = 128
+    window = VDNLayout(11 * block, 7, block, 9, 1, block, 0, 2, "both")
+    q = torch.ones(1, window.used, 1, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    k[:, window.frame_rows(6)[0] : window.frame_rows(6)[1]] = 2
+    v = torch.arange(window.used, dtype=torch.float32)[:, None, None].expand_as(k[0]).unsqueeze(0).bfloat16()
+    masks = []
+
+    def capture(query, key, value, **kwargs):
+        masks.append(kwargs["block_sparse_mask"])
+        return _eagle(query, key, value, **kwargs)
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=capture))
+    actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, sparsity=0.9)
+    # First and last global+anchor query groups, then frames 1..7.
+    assert masks[0].all() and masks[1].all()
+    # Frame 4 sees [prefix, frame 0, 2, 3, 4, 5, 6, 8, suffix].
+    assert masks[5].flatten().tolist() == [1, 1, 0, 0, 1, 0, 1, 1, 1]
+    keep = torch.zeros(window.used, dtype=torch.bool)
+    for index in (0, 1, 5, 7, 9, 10):
+        keep[index * block : (index + 1) * block] = True
+    start, stop = window.frame_rows(4)
+    expected = (
+        F.scaled_dot_product_attention(
+            q[:, start:stop].transpose(1, 2).float(),
+            k.transpose(1, 2).float(),
+            v.transpose(1, 2).float(),
+            attn_mask=keep.reshape(1, -1),
+            scale=0.07,
+        )
+        .transpose(1, 2)
+        .bfloat16()
+    )
+    torch.testing.assert_close(actual[:, start:stop], expected)
+
+
+@pytest.mark.cpu
+def test_eagle_full_cover_disables_pruning(monkeypatch):
+    window = VDNLayout(259, 1, 3, 2, 1, 128, 5, 1)
+    q, k, v = [torch.randn(1, 260, 1, 128).bfloat16() for _ in range(3)]
+    masks = []
+
+    def capture(query, key, value, **kwargs):
+        masks.append(kwargs["block_sparse_mask"])
+        return _eagle(query, key, value, **kwargs)
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=capture))
+    actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, sparsity=0.8)
+    assert len(masks) == 1 and masks[0].all()
+    torch.testing.assert_close(actual, _reference(q, k, v, window, 0.07))
+
+
+@pytest.mark.cpu
+def test_laser_recovers_fp16_value_overflow_and_retries_scores(monkeypatch):
+    window = VDNLayout(4, 0, 0, 1, 1, 4, 1, 1)
+    q = torch.ones(1, 4, 1, 128, dtype=torch.bfloat16)
+    v = torch.full_like(q, 2**17)
+    scales = []
+
+    def inject_overflow(query, key, value, **kwargs):
+        scales.append(kwargs["scale_value"])
+        if len(scales) == 1:
+            return None, torch.full_like(query, float("nan"))
+        return _laser(query, key, value, **kwargs)
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=inject_overflow))
+    out = vdnh3_npu.vdn_window_attention_npu(q, q, v, window, provider="laser", softmax_scale=0.125)
+    assert scales == [0.125, 0.25]
+    torch.testing.assert_close(out, v)
+
+
+@pytest.mark.cpu
+def test_laser_persistent_overflow_raises(monkeypatch):
+    window = VDNLayout(4, 0, 0, 1, 1, 4, 1, 1)
+    q = torch.ones(1, 4, 1, 128, dtype=torch.bfloat16)
+    scales = []
+
+    def nonfinite(query, key, value, **kwargs):
+        scales.append(kwargs["scale_value"])
+        return None, torch.full_like(query, float("nan"))
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=nonfinite))
+    with pytest.raises(FloatingPointError, match="Laser"):
+        vdnh3_npu.vdn_window_attention_npu(
+            q, q, q, window, provider="laser", softmax_scale=0.125, laser_input_scale=256
+        )
+    assert scales == [8192.0, 16384.0, 32768.0]
+
+
+@pytest.mark.cpu
+def test_laser_does_not_reuse_values_across_forwards(monkeypatch):
+    window = VDNLayout(4, 0, 0, 1, 1, 4, 1, 1)
+    q = torch.ones(1, 6, 1, 128, dtype=torch.bfloat16)
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(laser_attention=_laser))
+
+    for fill in (1, 3):
+        v = torch.full_like(q, fill)
+        v[:, window.used :] = float("nan")
+        actual = vdnh3_npu.vdn_window_attention_npu(q, q, v, window, provider="laser", softmax_scale=0.125)
+        torch.testing.assert_close(actual[:, : window.used], v[:, : window.used])
+        assert not actual[:, window.used :].count_nonzero()
+
+    with pytest.raises(FloatingPointError, match="Laser"):
+        vdnh3_npu.vdn_window_attention_npu(q, q, v.fill_(float("inf")), window, provider="laser", softmax_scale=0.125)

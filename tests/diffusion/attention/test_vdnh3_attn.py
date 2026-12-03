@@ -1,18 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     VDNAttentionBackend,
+    VDNAttentionImpl,
     VDNLayout,
     window_plan,
     windowed_attention,
 )
 from vllm_omni.diffusion.attention.capabilities import ExecutionContext, SupportStatus
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -42,6 +49,99 @@ def _sdpa(q, k, v, mask=None):
 def test_vdn_backend_is_registered():
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_path().endswith("vdnh3_attn.VDNAttentionBackend")
     assert DiffusionAttentionBackendEnum.VDNH3_ATTN.get_class().supports_multi_doc_packed_varlen() is False
+
+
+@pytest.mark.parametrize(
+    ("provider", "sparsity"), [("flash_attn", None), ("laser", None), ("eagle_bsa", None), ("eagle_bsa", 0.8)]
+)
+def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity):
+    from vllm_omni.diffusion.attention.backends import vdnh3_attn, vdnh3_npu
+
+    options = {"vdn_npu_provider": provider}
+    if sparsity is not None:
+        options["vdn_npu_sparsity"] = sparsity
+    config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
+    spec, _ = config.resolve_with_source("minimax_h3.dit")
+    assert spec.backend_kwargs() == options
+    assert "npu" in VDNAttentionBackend.supported_platforms
+    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(FlashAttentionImpl, "__init__", lambda self, **kw: vars(self).update(causal=False, **kw))
+    impl = VDNAttentionImpl(num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs=spec.backend_kwargs())
+    window = VDNLayout(5, 1, 2, 3, 1, 1, 1, 0)
+    q = torch.zeros(1, 8, 2, 128, dtype=torch.bfloat16)
+    calls = []
+    monkeypatch.setattr(vdnh3_npu, "vdn_window_attention_npu", lambda *args, **kw: calls.append((args, kw)) or q)
+    metadata = AttentionMetadata(extra={"vdn_window": window, "laser_input_scale": 8.0})
+    assert impl.forward_npu(q, q, q, metadata) is q
+    args, kw = calls.pop()
+    assert args[3] is window
+    assert kw == dict(provider=provider, softmax_scale=0.125, laser_input_scale=8.0, sparsity=sparsity or 0.0)
+    dense_metadata = AttentionMetadata(extra={"valid_kv_length": 5})
+    monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata: metadata)
+    assert impl.forward_npu(q, q, q, dense_metadata) is dense_metadata
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    ("backend", "provider", "sparsity"),
+    [
+        ("FLASH_ATTN", "laser", None),
+        ("VDNH3_ATTN", "unknown", None),
+        ("VDNH3_ATTN", "laser", 0.8),
+        ("VDNH3_ATTN", None, 0.8),
+        ("VDNH3_ATTN", "eagle_bsa", float("nan")),
+        ("VDNH3_ATTN", "eagle_bsa", True),
+        ("VDNH3_ATTN", "eagle_bsa", 1.0),
+        ("VDNH3_ATTN", "eagle_bsa", -0.1),
+    ],
+)
+def test_vdn_invalid_provider_config(backend, provider, sparsity):
+    with pytest.raises(ValueError, match="vdn_npu"):
+        AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_sparsity=sparsity)
+
+
+@pytest.mark.parametrize("frames", [6, 21])
+def test_flash_npu_uses_only_valid_window_keys(monkeypatch, frames):
+    from vllm_omni.diffusion.attention.backends import vdnh3_attn
+
+    monkeypatch.setattr(vdnh3_attn.current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    lengths = []
+
+    def fusion(q, k, v, **kw):
+        assert kw["input_layout"] == "BSND"
+        assert kw["head_num"] == 2 and kw["scale"] == 0.125
+        assert kw["sparse_mode"] == 0 and kw["atten_mask"] is None and kw["keep_prob"] == 1.0
+        assert all(t.is_contiguous() and t.dtype == torch.bfloat16 for t in (q, k, v))
+        lengths.append((q.shape[1], k.shape[1]))
+        return (
+            F.scaled_dot_product_attention(*(t.transpose(1, 2).float() for t in (q, k, v)), scale=0.125)
+            .transpose(1, 2)
+            .bfloat16(),
+        )
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=fusion))
+    impl = VDNAttentionImpl(
+        num_heads=2, head_size=128, softmax_scale=0.125, backend_kwargs={"vdn_npu_provider": "flash_attn"}
+    )
+    window = VDNLayout(7 + frames * 2, 2, 5, frames, 1, 2, 5, 1)
+    q, k, v = [torch.randn(1, window.used + 3, 2, 128).bfloat16() for _ in range(3)]
+    actual = impl.forward(q, k, v, AttentionMetadata(extra={"vdn_window": window}))
+    expected = (
+        F.scaled_dot_product_attention(
+            *(t[:, : window.used].transpose(1, 2).float() for t in (q, k, v)),
+            attn_mask=_dense_mask(window),
+            scale=0.125,
+        )
+        .transpose(1, 2)
+        .bfloat16()
+    )
+    torch.testing.assert_close(actual[:, : window.used], expected)
+    assert not actual[:, window.used :].count_nonzero()
+    if frames == 6:
+        assert lengths == [(window.used, window.used)]
+    else:
+        assert any(sq != skv and skv < window.used for sq, skv in lengths)
 
 
 @pytest.mark.parametrize("anchor_frames", ["none", "columns", "rows", "both"])

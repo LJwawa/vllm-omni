@@ -1419,7 +1419,16 @@ class MiniMaxH3Pipeline(
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
         if self._vdn is not None:
+            if modular:
+                raise ValueError("VDN-H3 requires the native MiniMax-H3 checkpoint partitions")
             self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
+            logger.info(
+                "VDN-H3 %s: base DiT=%s, requested revision=%s, FL2VA-trained adapter=%s",
+                "experimental transfer to native Ref2VA" if self.partition == "ref2va" else "FL2VA",
+                model_path / transformer_component,
+                od_config.revision,
+                self._vdn.root,
+            )
             # The hybrid modules must exist before the branch tensors stream in.
             self.transformer.enable_vdn(self._vdn.config)
         if self._vdn is None and not modular:

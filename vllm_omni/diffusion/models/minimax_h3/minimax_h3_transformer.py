@@ -1090,7 +1090,19 @@ class MiniMaxH3DiTModel(nn.Module):
     def _vdn_window(self, layout: VideoTokenLayout | None, *, text_len: int, num_requests: int) -> VDNLayout:
         if num_requests != 1 or layout is None or layout.used_len is None:
             raise ValueError("VDN-H3 attention needs one packed request with its video layout per forward")
-        target = next(span for span in reversed(layout.video_spans) if span.role == "target")
+        # Reference videos can appear in multiple spans separated by audio and
+        # images. They are global context; only the final target is windowed.
+        spans = layout.video_spans
+        if not spans or spans[-1].role != "target" or any(span.role != "reference" for span in spans[:-1]):
+            raise ValueError("VDN-H3 needs exactly one target video after its references")
+        previous_end = text_len
+        for span in spans:
+            if min(span.latent_grid) <= 0 or span.start < previous_end:
+                raise ValueError("VDN-H3 video spans must be positive, ordered and non-overlapping")
+            previous_end = span.start + span.length
+        if previous_end != layout.used_len:
+            raise ValueError("VDN-H3 target video must end at the last used row")
+        target = spans[-1]
         return self.vdn_config.window(
             used=layout.used_len, text_len=text_len, video_start=target.start, grid=target.latent_grid
         )

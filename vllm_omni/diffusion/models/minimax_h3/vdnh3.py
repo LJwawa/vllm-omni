@@ -51,7 +51,7 @@ from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.model_loader.hub_prefetch import prefetch_subfolders
-from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -76,6 +76,7 @@ _CONV_TAPS = 5
 _BRANCH_KEY = re.compile(r"^transformer_blocks\.(\d+)\.attn\.((?:linear_attention|softmax_gate|to_out_linear)\..+)$")
 _LORA_KEY = re.compile(r"^(.+)\.lora_([AB])\.[^.]+\.weight$")
 VDN_TASKS = frozenset({"t2va", "fl2va"})
+_PARTITION_TASKS = {"fl2va": VDN_TASKS, "ref2va": frozenset({"ref2va"})}
 # The served checkpoint's directory inside the OpenVDN release.
 VDN_CHECKPOINT = "stage-dmd-step-250"
 
@@ -158,10 +159,11 @@ def _checkpoint_dir(path: str, *, from_hub: bool) -> Path | None:
 
 
 class VDNCheckpoint:
-    """An exploded OpenVDN ``weights`` artifact applied over base H3 FL2VA."""
+    """An OpenVDN FL2VA-trained delta fused into one native H3 partition."""
 
     def __init__(self, root: Path, spec: Mapping[str, Any], metadata: Mapping[str, Any], *, head_dim: int) -> None:
         self.root = root
+        self.supported_tasks = _PARTITION_TASKS["fl2va"]
         self.metadata = dict(metadata.get("metadata") or {})
         if self.metadata.get("turbo_num_steps") is None:
             raise ValueError(f"{root}: VDN-H3 serving takes the 8-step DMD checkpoint ({VDN_CHECKPOINT})")
@@ -289,8 +291,10 @@ class VDNCheckpoint:
         self._loras.clear()
 
     def check_serving_contract(self, *, partition: str, od_config: OmniDiffusionConfig) -> None:
-        if partition != "fl2va":
-            raise ValueError("VDN-H3 is trained on the FL2VA partition; serve it with --task-type fl2va")
+        if partition not in _PARTITION_TASKS:
+            raise ValueError("VDN-H3 requires a single native FL2VA or Ref2VA partition")
+        if partition == "ref2va" and str(od_config.task_type).lower() != "ref2va":
+            raise ValueError("Experimental VDN transfer onto native Ref2VA requires explicit --task-type ref2va")
         backend = _resolve_dit_attention_backend(od_config)
         if backend != "VDNH3_ATTN":
             raise ValueError(
@@ -298,15 +302,28 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if any(int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree")):
+        if any(
+            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
+        ):
             raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
-        if resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE):
+        offload = resolve_offload(od_config)
+        if offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE):
             # Its host-weight plan installs the DiT without load_weights(), where the fusion lives.
             raise ValueError("VDN-H3 is fused while the weights stream in; use a non-distributed offload mode")
+        if getattr(od_config, "kv_isolate", False) or getattr(od_config, "kv_offload_config", None) is not None:
+            raise ValueError("VDN-H3 needs all reference rows; reference-KV isolation and offload are unsupported")
+        if partition == "ref2va" or current_omni_platform.is_npu():
+            if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
+                raise ValueError("VDN-H3 on Ascend or native Ref2VA requires BF16 weights")
+            if offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT):
+                raise ValueError("VDN-H3 on Ascend or native Ref2VA requires a resident DiT")
+            if getattr(od_config, "step_execution", False) and getattr(od_config, "max_num_seqs", 1) != 1:
+                raise ValueError("VDN-H3 on Ascend or native Ref2VA supports single-request step execution only")
+        self.supported_tasks = _PARTITION_TASKS[partition]
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
-        if task not in VDN_TASKS:
-            raise OmniClientError(f"VDN-H3 serves {sorted(VDN_TASKS)}, got task={task!r}")
+        if task not in self.supported_tasks:
+            raise OmniClientError(f"VDN-H3 serves {sorted(self.supported_tasks)}, got task={task!r}")
         if sampling.lora_request is not None:
             raise OmniClientError("VDN-H3 fuses its adapters at startup; per-request LoRA is unavailable")
         steps = self.num_inference_steps
@@ -484,11 +501,27 @@ def _outside_window_state(
     return left + right
 
 
+def _load_npu_vdn_frontend():
+    try:
+        from fla_npu.ops.vdn import vdn_forward_from_features
+    except ImportError as e:
+        raise ImportError(
+            "VDN-H3 on Ascend requires fla_npu.ops.vdn.vdn_forward_from_features "
+            "from flashserve/flash-linear-attention-npu#1394 and its matching VDN operator payload"
+        ) from e
+    return vdn_forward_from_features
+
+
 class VDNLinearBranch(nn.Module):
     """OpenVDN's BidirectionalLinearBranch on this rank's heads."""
 
     def __init__(self, hidden: int, heads: int, head_dim: int, config: VDNConfig, *, prefix: str) -> None:
         super().__init__()
+        self._npu_frontend = None
+        if current_omni_platform.is_npu():
+            if config.bridge != "alpha" or head_dim != 128:
+                raise ValueError("VDN-H3 on Ascend requires the alpha bridge and head_dim=128")
+            self._npu_frontend = _load_npu_vdn_frontend()
         local_heads = heads // get_tensor_model_parallel_world_size()
         self.config = config
         self.short_conv = _ShortConv(local_heads * head_dim, config.short_conv) if config.short_conv else None
@@ -562,15 +595,54 @@ class VDNLinearBranch(nn.Module):
         def by_frame(tokens: torch.Tensor) -> torch.Tensor:  # [F*S, h, d] -> [F, h, S, d]
             return tokens.view(frames, per_frame, heads, -1).transpose(1, 2).contiguous()
 
-        state = self._state(
-            by_frame(self._features("k", k[rows], grid)),
-            by_frame(self._features("v", v[rows], grid)),
-            beta[rows].view(frames, per_frame, heads).transpose(1, 2),
-            x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32),
-            text,
-            bounds,
-        )
-        readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)  # [F, h, S, d]
+        video_beta = beta[rows].view(frames, per_frame, heads).transpose(1, 2)
+        frame_mean = x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
+        if self._npu_frontend is not None:
+            # The Ascend frontend takes raw projections in token-major storage, with
+            # [frame, head, token, channel] views, and inclusive post-anchor bounds.
+            def raw_frames(tokens: torch.Tensor) -> torch.Tensor:
+                return tokens[rows].contiguous().view(frames, per_frame, heads, head_dim).transpose(1, 2)
+
+            short_conv = (
+                {
+                    proj: (
+                        getattr(self.short_conv, f"{proj}_sp").weight,
+                        getattr(self.short_conv, f"{proj}_tm").weight.squeeze(1),
+                    )
+                    for proj in self.short_conv.targets
+                }
+                if self.short_conv is not None
+                else None
+            )
+            clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
+            text_k, text_v, text_beta = text if text is not None else (None, None, None)
+            readout = self._npu_frontend(
+                raw_frames(q),
+                raw_frames(k),
+                raw_frames(v),
+                video_beta.contiguous(),
+                torch.tensor(clipped, dtype=torch.int64, device="cpu"),
+                frame_mean=frame_mean,
+                down_weight=self.alpha.down.weight,
+                up_weight=self.alpha.up.weight,
+                dt_bias=self.alpha.dt_bias,
+                a_log=self.alpha.A_log,
+                text_k=text_k,
+                text_v=text_v,
+                text_beta=text_beta,
+                short_conv=short_conv,
+                frame_size=grid[1:],
+            )
+        else:
+            state = self._state(
+                by_frame(self._features("k", k[rows], grid)),
+                by_frame(self._features("v", v[rows], grid)),
+                video_beta,
+                frame_mean,
+                text,
+                bounds,
+            )
+            readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)
         readout = readout.float()
         readout = readout * torch.rsqrt(readout.pow(2).mean(-1, keepdim=True) + 1e-6) * self.norm.weight.float()
         gate = self.output_gate(x[rows]).float().view(frames, per_frame, heads, head_dim)
