@@ -220,6 +220,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
         eagle_paged = options.pop("vdn_npu_eagle_paged", False)
         eagle_pack_backend = options.pop("vdn_npu_eagle_pack_backend", None)
         eagle_pack_q_view = options.pop("vdn_npu_eagle_pack_q_view", False)
+        eagle_mask_stats = options.pop("vdn_npu_eagle_mask_stats", False)
         if (
             provider is not None
             or sparsity is not None
@@ -228,6 +229,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             or eagle_paged
             or eagle_pack_backend is not None
             or eagle_pack_q_view
+            or eagle_mask_stats
         ) and not current_omni_platform.is_npu():
             raise ValueError("VDN NPU provider options require an Ascend NPU")
         if not isinstance(eagle_fused_pool, bool) or (eagle_fused_pool and provider != "eagle_bsa"):
@@ -242,6 +244,8 @@ class VDNAttentionImpl(FlashAttentionImpl):
             raise ValueError("vdn_npu_eagle_pack_backend must be 'torch', 'triton' or 'triton_page' for eagle_bsa")
         if not isinstance(eagle_pack_q_view, bool) or (eagle_pack_q_view and provider != "eagle_bsa"):
             raise ValueError("vdn_npu_eagle_pack_q_view is a boolean option for the eagle_bsa provider")
+        if not isinstance(eagle_mask_stats, bool) or (eagle_mask_stats and provider != "eagle_bsa"):
+            raise ValueError("vdn_npu_eagle_mask_stats is a boolean option for the eagle_bsa provider")
         super().__init__(*args, backend_kwargs=options or None, **kwargs)
         self._vdn_npu_provider = provider or "laser"
         self._vdn_npu_sparsity = float(sparsity or 0.0)
@@ -250,6 +254,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
         self._vdn_npu_eagle_paged = eagle_paged
         self._vdn_npu_eagle_pack_backend = eagle_pack_backend or "torch"
         self._vdn_npu_eagle_pack_q_view = eagle_pack_q_view
+        self._vdn_npu_eagle_mask_stats = eagle_mask_stats
 
     def forward_npu(
         self,
@@ -296,6 +301,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             eagle_paged=self._vdn_npu_eagle_paged,
             eagle_pack_backend=self._vdn_npu_eagle_pack_backend,
             eagle_pack_q_view=self._vdn_npu_eagle_pack_q_view,
+            eagle_mask_stats=self._vdn_npu_eagle_mask_stats,
         )
 
     def _dense(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:

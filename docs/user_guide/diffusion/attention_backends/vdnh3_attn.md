@@ -111,6 +111,9 @@ The experimental `vdn_npu_eagle_pack_backend: triton_page` uses a page
 kernel for layouts with up to two contiguous source runs per KV page
 and falls back to PyTorch for other layouts.
 
+`vdn_npu_eagle_mask_stats: true` logs the fraction of kept sparse blocks
+and synchronizes with the device. The default `false` skips the reduction.
+
 The paged route requires Ascend 910B4, Triton Ascend and the MindIE-SD
 plugin plus matching Eagle OPP from
 [MindIE-SD PR #930](https://gitcode.com/Ascend/MindIE-SD/pull/930).

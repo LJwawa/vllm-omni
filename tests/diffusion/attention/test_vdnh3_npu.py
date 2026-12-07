@@ -290,8 +290,12 @@ def test_eagle_grouped_score_and_mask_counts():
     assert mask.flatten(2).tolist() == [[[1, 1]], [[1, 1]], [[1, 0]]]
     assert counts.dtype == torch.int32
     assert torch.equal(counts, mask.sum(-1, dtype=torch.int32))
+    mask_only, omitted = eagle_select_mask(scores, protection, groups, 1, 0.5, return_counts=False)
+    assert omitted is None
+    assert torch.equal(mask_only, mask)
     torch.library.opcheck(eagle_grouped_score, (q, k, table, groups, 2.0, 5))
     torch.library.opcheck(eagle_select_mask, (scores, protection, groups, 1, 0.5))
+    torch.library.opcheck(eagle_select_mask, (scores, protection, groups, 1, 0.5, False))
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
@@ -337,6 +341,8 @@ def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch):
 
         def record(*args, stage=stage, op=op, **kwargs):
             calls.append(stage)
+            if stage == "eagle_select_mask":
+                assert kwargs["return_counts"] is False
             return op(*args, **kwargs)
 
         monkeypatch.setattr(vdnh3_npu, stage, record)

@@ -14,6 +14,7 @@ underlying provider and its hardware requirements.
 | B3. Paged consumer | Already implemented. One call consumes sparse windows and the shared NPSD bank. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
 | B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
 | B5. Restore and gate | Already implemented. The first eligible geometry is checked against the PyTorch implementation. | `vdn_npu_eagle_fused_postprocess: true` (default `false`). |
+| B8. Mask statistics | Implemented. Eagle selects the same mask and skips the count reduction on the normal path. Request-level engagement remains pending. | `vdn_npu_eagle_mask_stats: true` enables diagnostics (default `false`). |
 
 ### B1. Pack backend selection
 
@@ -70,3 +71,12 @@ CPU tests cover exact metadata, fallback output and custom-op shape
 registration. The hardware test checks the page kernel bit for bit against
 PyTorch for split pages, tail padding and strided input. Ascend compilation
 and latency are pending.
+
+### B8. Optional mask statistics
+
+The selector skips its final count reduction when Eagle needs only the
+mask. Direct users of the custom op still get counts by default.
+With `vdn_npu_eagle_mask_stats: true`, the sparse path computes and logs
+the kept fraction over valid blocks. This synchronizes with the device.
+Keep the default `false` for timing runs. CPU tests verify identical masks
+and the presence or absence of counts. NPU timing is pending.

@@ -503,10 +503,20 @@ def _score_shape(
     return q_pool.new_empty((score_elements * q_pool.size(1),))
 
 
-@torch.library.custom_op("vllm_omni::eagle_select_mask", mutates_args=())
+@torch.library.custom_op(
+    "vllm_omni::eagle_select_mask",
+    mutates_args=(),
+    schema="(Tensor scores, Tensor protection, SymInt[] groups, SymInt heads, float sparsity, "
+    "bool return_counts=True) -> (Tensor, Tensor?)",
+)
 def eagle_select_mask(
-    scores: torch.Tensor, protection: torch.Tensor, groups: list[int], heads: int, sparsity: float
-) -> tuple[torch.Tensor, torch.Tensor]:
+    scores: torch.Tensor,
+    protection: torch.Tensor,
+    groups: list[int],
+    heads: int,
+    sparsity: float,
+    return_counts: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Retain threshold ties, OR in structural protection and clear padded cells."""
     mask = torch.zeros((protection.size(0), heads, *protection.shape[1:]), dtype=torch.int8, device=scores.device)
     for job, count, qb, kb, _, offset in _score_groups(groups):
@@ -515,14 +525,19 @@ def eagle_select_mask(
         threshold = probs.topk(keep, dim=-1).values[..., -1:]
         selected = (probs >= threshold) | protection[job : job + count, None, :qb, :kb]
         mask[job : job + count, :, :qb, :kb] = selected
-    return mask, mask.sum(dim=-1, dtype=torch.int32)
+    return mask, mask.sum(dim=-1, dtype=torch.int32) if return_counts else None
 
 
 @eagle_select_mask.register_fake
 def _mask_shapes(
-    scores: torch.Tensor, protection: torch.Tensor, groups: list[int], heads: int, sparsity: float
-) -> tuple[torch.Tensor, torch.Tensor]:
+    scores: torch.Tensor,
+    protection: torch.Tensor,
+    groups: list[int],
+    heads: int,
+    sparsity: float,
+    return_counts: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     jobs, qb, kb = protection.shape
-    return scores.new_empty((jobs, heads, qb, kb), dtype=torch.int8), scores.new_empty(
-        (jobs, heads, qb), dtype=torch.int32
-    )
+    mask = scores.new_empty((jobs, heads, qb, kb), dtype=torch.int8)
+    counts = scores.new_empty((jobs, heads, qb), dtype=torch.int32) if return_counts else None
+    return mask, counts
