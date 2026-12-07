@@ -88,12 +88,13 @@ flag with this DiT-specific configuration for the Flash Attention baseline:
 | `laser` | MindIE-SD Laser over the same keys, with scoped KV reuse and bounded overflow recovery. This is the Ascend default |
 | `eagle_bsa` | MindIE-SD Eagle over legal keys in TND layout. `vdn_npu_sparsity` defaults to 0. Set it to 0.8 in the DiT configuration to evaluate block selection |
 
-Set `vdn_npu_eagle_fused_pool: true` in the DiT configuration to opt into
-layer-wide block pooling for sparse Eagle BF16 inputs with seven local heads
-and head dimension 128 on Triton Ascend. The kernel gathers the window rows, pools
-identical ordered key pages once and divides tail blocks by their valid row
-counts. Each window selects its mask using the pooled data and passes the mask
-to Eagle BSA. Larger plans and other head geometries use per-window pooling.
+Set `vdn_npu_eagle_fused_pool: true` in the DiT configuration to opt into four
+preprocessing operators for sparse Eagle BF16 inputs with seven local heads
+and head dimension 128. Triton Ascend packs Q/K/V and pools the packed blocks,
+dividing tails by their valid row counts. Grouped scoring and mask selection
+use torch NPU primitives. Identical legal K/V pages are packed and pooled once,
+and each window reads its rows and mask for the TND Eagle consumer. Larger
+plans and other head geometries use per-window preprocessing.
 
 The explicit combination of `--task-type ref2va`, the official VDN adapter,
 and `VDNH3_ATTN` loads the FL2VA-trained adapter into the native Ref2VA

@@ -10,7 +10,13 @@ import torch.nn.functional as F
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends import vdnh3_npu
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout, window_plan
-from vllm_omni.diffusion.attention.ops.vdn_eagle_pool import plan_eagle_pool, pool_eagle_blocks
+from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
+    eagle_grouped_score,
+    eagle_pool_blocks,
+    eagle_select_mask,
+    pack_eagle_qkv,
+    plan_eagle_preprocess,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -154,12 +160,16 @@ def _shared_pool_inputs(device):
         (5, 135, torch.cat((page, torch.tensor([199, 200])))),
         (135, 201, page),
     )
-    plan = plan_eagle_pool(groups, 201, device)
+
+    def no_protection(keys, start, stop):
+        return torch.zeros(((stop - start + 127) // 128, (keys.numel() + 127) // 128), dtype=torch.bool)
+
+    plan = plan_eagle_preprocess(groups, 201, device, no_protection)
     assert plan is not None
-    assert plan.num_query_blocks == 3
-    assert plan.rows.shape == (5, 128)
-    assert plan.windows[1][1].tolist() == [0, 1]
-    assert plan.windows[2][1].tolist() == [0]
+    assert plan.q_records.tolist() == [[0, 128], [128, 2], [130, 66]]
+    assert plan.k_records.tolist() == [[0, 128], [128, 2]]
+    assert plan.block_table[0].tolist() == [0, 1]
+    assert plan.block_table[1, 0].item() == 0
 
     rng = torch.Generator().manual_seed(11)
     packed = torch.randint(-8, 9, (201, 21, 128), generator=rng).bfloat16()
@@ -176,16 +186,39 @@ def _shared_pool_inputs(device):
             )
         ]
     )
-    q_device, k_device, _ = packed.to(device).split(7, dim=1)
-    return q_device, k_device, plan, expected
+    return packed.to(device).split(7, dim=1), plan, page, expected
 
 
 @pytest.mark.cpu
 def test_eagle_pool_reuses_pages_and_excludes_tail_padding():
-    q, k, plan, expected = _shared_pool_inputs(torch.device("cpu"))
-    actual = pool_eagle_blocks(q, k, plan.rows, plan.num_query_blocks)
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    torch.library.opcheck(pool_eagle_blocks, (q, k, plan.rows, plan.num_query_blocks))
+    (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("cpu"))
+    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index)
+    assert torch.equal(q_packed, q[5:])
+    assert torch.equal(k_bank[:128], k[page])
+    assert torch.equal(v_bank[128:130], v[199:201])
+    assert not torch.count_nonzero(k_bank[130:]) and not torch.count_nonzero(v_bank[130:])
+    actual = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records)
+    torch.testing.assert_close(torch.cat(actual), expected, atol=0, rtol=0)
+    torch.library.opcheck(pack_eagle_qkv, (q, k, v, plan.q_index, plan.k_index))
+    torch.library.opcheck(eagle_pool_blocks, (q_packed, k_bank, plan.q_records, plan.k_records))
+
+
+@pytest.mark.cpu
+def test_eagle_grouped_score_and_mask_counts():
+    groups = [0, 2, 1, 2, 0, 0, 2, 1, 1, 1, 2, 4]
+    q, k = (torch.tensor(rows, dtype=torch.bfloat16).view(-1, 1, 1) for rows in ([1, 1, 2], [3, 1]))
+    table = torch.tensor([[0, 1], [1, 1], [1, 0]], dtype=torch.int32)
+    protection = torch.tensor([[[False, True]], [[False, False]], [[False, True]]])
+    scores = eagle_grouped_score(q, k, table, groups, 2.0, 5)
+    assert scores.tolist() == [6.0, 2.0, 2.0, 2.0, 4.0]
+    mask, counts = eagle_select_mask(scores, protection, groups, 1, 0.5)
+    # Protection admits the lower-scored key, ties are kept, and even a
+    # protected cell outside a job's real key length stays zero.
+    assert mask.flatten(2).tolist() == [[[1, 1]], [[1, 1]], [[1, 0]]]
+    assert counts.dtype == torch.int32
+    assert torch.equal(counts, mask.sum(-1, dtype=torch.int32))
+    torch.library.opcheck(eagle_grouped_score, (q, k, table, groups, 2.0, 5))
+    torch.library.opcheck(eagle_select_mask, (scores, protection, groups, 1, 0.5))
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
@@ -195,11 +228,15 @@ def test_eagle_pool_npu_matches_reference():
     pytest.importorskip("torch_npu")
     if not HAS_TRITON:
         pytest.skip("Triton Ascend is required")
-    q, k, plan, expected = _shared_pool_inputs(torch.device("npu"))
-    first = pool_eagle_blocks(q, k, plan.rows, plan.num_query_blocks)
-    torch.testing.assert_close(first.cpu(), expected, atol=0, rtol=0)
+    (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("npu"))
+    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index)
+    torch.testing.assert_close(k_bank[:128].cpu(), k.cpu()[page], atol=0, rtol=0)
+    assert not torch.count_nonzero(v_bank[130:].cpu())
+    first = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records))
+    torch.testing.assert_close(first.cpu(), expected, atol=0.00390625, rtol=0)
     for _ in range(2):
-        torch.testing.assert_close(pool_eagle_blocks(q, k, plan.rows, plan.num_query_blocks), first, atol=0, rtol=0)
+        actual = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records))
+        torch.testing.assert_close(actual, first, atol=0, rtol=0)
 
 
 @pytest.mark.cpu
@@ -214,17 +251,21 @@ def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch):
         masks.append(kwargs["block_sparse_mask"])
         return _eagle(query, key, value, **kwargs)
 
-    def pool(*args):
-        calls.append(args)
-        return pool_eagle_blocks(*args)
-
     monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=capture))
-    monkeypatch.setattr(vdnh3_npu, "pool_eagle_blocks", pool)
+    stages = ("pack_eagle_qkv", "eagle_pool_blocks", "eagle_grouped_score", "eagle_select_mask")
+    for stage in stages:
+        op = getattr(vdnh3_npu, stage)
+
+        def record(*args, stage=stage, op=op):
+            calls.append(stage)
+            return op(*args)
+
+        monkeypatch.setattr(vdnh3_npu, stage, record)
     kwargs = dict(provider="eagle_bsa", softmax_scale=0.07, sparsity=0.8)
     reference = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, **kwargs)
     num_windows = len(window_plan(window, torch.device("cpu")))
     actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, eagle_fused_pool=True, **kwargs)
-    assert len(calls) == 1
+    assert calls == list(stages)
     for actual_mask, ref_mask in zip(masks[num_windows:], masks[:num_windows], strict=True):
         assert torch.equal(actual_mask, ref_mask)
     torch.testing.assert_close(actual, reference, atol=0, rtol=0)

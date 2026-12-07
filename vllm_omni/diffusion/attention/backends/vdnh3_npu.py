@@ -5,7 +5,7 @@
 import atexit
 import logging
 import math
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 import torch.nn.functional as F
@@ -14,11 +14,15 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout, window_plan, windowed_attention
 from vllm_omni.diffusion.attention.ops.rainfusion_hybrid import _pool
-from vllm_omni.diffusion.attention.ops.vdn_eagle_pool import BLOCK_SIZE as _EAGLE_BLOCK_SIZE
-from vllm_omni.diffusion.attention.ops.vdn_eagle_pool import (
-    eagle_pool_npu_supported,
-    plan_eagle_pool,
-    pool_eagle_blocks,
+from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import BLOCK_SIZE as _EAGLE_BLOCK_SIZE
+from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
+    EaglePreprocessPlan,
+    eagle_grouped_score,
+    eagle_pool_blocks,
+    eagle_preprocess_npu_supported,
+    eagle_select_mask,
+    pack_eagle_qkv,
+    plan_eagle_preprocess,
 )
 
 logger = init_logger(__name__)
@@ -28,11 +32,13 @@ _LASER_MAX_RETRIES = 4
 
 
 @lru_cache(maxsize=16)
-def _eagle_pool_plan(window: VDNLayout, device: torch.device):
-    return plan_eagle_pool(window_plan(window, torch.device("cpu")), window.used, device)
+def _eagle_preprocess_plan(window: VDNLayout, device: torch.device) -> EaglePreprocessPlan | None:
+    return plan_eagle_preprocess(
+        window_plan(window, torch.device("cpu")), window.used, device, partial(_eagle_protection, window=window)
+    )
 
 
-atexit.register(_eagle_pool_plan.cache_clear)
+atexit.register(_eagle_preprocess_plan.cache_clear)
 
 
 def _mindie_ops():
@@ -99,19 +105,9 @@ def _laser_window(query, key, value, window, scale, input_scale):
     return out
 
 
-def _eagle_mask(query, key, key_rows, start, window, scale, sparsity, pooled=None):
+def _eagle_protection(key_rows: torch.Tensor, start: int, stop: int, *, window: VDNLayout) -> torch.Tensor:
     block = _EAGLE_BLOCK_SIZE
-    q_blocks, kv_blocks = math.ceil(query.shape[1] / block), math.ceil(key.shape[1] / block)
-    if not sparsity or key_rows is None:
-        # Dense query groups include global rows, row anchors and full cover.
-        return torch.ones((1, query.shape[2], q_blocks, kv_blocks), dtype=torch.int8, device=query.device)
-
-    q_pool, k_pool = pooled if pooled is not None else (_pool(query, block), _pool(key, block))
-    scores = (torch.einsum("bqhd,bkhd->bhqk", q_pool, k_pool) * scale).softmax(dim=-1)
-    keep = math.ceil(kv_blocks * (1 - sparsity))
-    threshold = scores.topk(keep, dim=-1).values[..., -1:]
-    selected = scores >= threshold
-
+    kv_blocks = math.ceil(len(key_rows) / block)
     # A boundary block can contain protected and ordinary rows. Protect the
     # whole block here, after the VDN plan has removed every illegal key.
     protected = (key_rows < window.video_start) | (key_rows >= window.video_end)
@@ -122,17 +118,32 @@ def _eagle_mask(query, key, key_rows, start, window, scale, sparsity, pooled=Non
 
     # Protect keys from each query block's own frames. The original rows in
     # the local window are contiguous and known to the shared window plan.
-    q_first = start + torch.arange(0, query.shape[1], block, device=query.device)
-    q_last = (q_first + block - 1).clamp(max=start + query.shape[1] - 1)
+    q_first = torch.arange(start, stop, block, device=key_rows.device)
+    q_last = (q_first + block - 1).clamp(max=stop - 1)
     frame_size = window.tokens_per_frame
     left = ((q_first - window.video_start) // frame_size) * frame_size + window.video_start
     right = ((q_last - window.video_start) // frame_size + 1) * frame_size + window.video_start
     k_first = key_rows[::block]
-    k_last = key_rows[(torch.arange(1, kv_blocks + 1, device=query.device) * block - 1).clamp(max=len(key_rows) - 1)]
+    k_last = key_rows[(torch.arange(1, kv_blocks + 1, device=key_rows.device) * block - 1).clamp(max=len(key_rows) - 1)]
     local = (k_first[None, :] < right[:, None]) & (k_last[None, :] >= left[:, None])
-    protected_blocks = local | protected_cols[None, :]
+    return local | protected_cols[None, :]
+
+
+def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
+    block = _EAGLE_BLOCK_SIZE
+    q_blocks, kv_blocks = math.ceil(query.shape[1] / block), math.ceil(key.shape[1] / block)
+    if not sparsity or key_rows is None:
+        # Dense query groups include global rows, row anchors and full cover.
+        return torch.ones((1, query.shape[2], q_blocks, kv_blocks), dtype=torch.int8, device=query.device)
+
+    q_pool, k_pool = _pool(query, block), _pool(key, block)
+    scores = (torch.einsum("bqhd,bkhd->bhqk", q_pool, k_pool) * scale).softmax(dim=-1)
+    keep = math.ceil(kv_blocks * (1 - sparsity))
+    threshold = scores.topk(keep, dim=-1).values[..., -1:]
+    selected = scores >= threshold
+    protected_blocks = _eagle_protection(key_rows, start, start + query.shape[1], window=window)
     selected |= protected_blocks[None, None]
-    if pooled is None and logger.isEnabledFor(logging.DEBUG):
+    if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
             "VDN Eagle Q rows [%d, %d): protected=%d/%d blocks, actual sparsity=%.3f",
             start,
@@ -154,26 +165,31 @@ def _eagle_window(query, key, value, window, scale, sparsity, fused_pool):
     if (
         fused_pool
         and sparsity
-        and not (query.requires_grad or key.requires_grad)
-        and (query.device.type == "cpu" or eagle_pool_npu_supported(query, key))
+        and not (query.requires_grad or key.requires_grad or value.requires_grad)
+        and (query.device.type == "cpu" or eagle_preprocess_npu_supported(query, key, value))
     ):
-        plan = _eagle_pool_plan(window, query.device)
+        plan = _eagle_preprocess_plan(window, query.device)
     if plan is not None:
-        bank = pool_eagle_blocks(query[0], key[0], plan.rows, plan.num_query_blocks)
-        key_bank = bank[plan.num_query_blocks :]
-        logger.info_once("VDN Eagle uses layer-wide shared Q/K block pooling")
+        q_packed, k_bank, v_bank = pack_eagle_qkv(query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index)
+        q_pool, k_pool = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records)
+        scores = eagle_grouped_score(q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements)
+        masks, _ = eagle_select_mask(scores, plan.protection, plan.groups, query.shape[2], sparsity)
+        logger.info_once("VDN Eagle uses four-stage RF preprocessing with shared KV pages")
     elif fused_pool and sparsity:
-        logger.info_once("VDN Eagle uses per-window pooling for unsupported input or window geometry")
+        logger.info_once("VDN Eagle uses per-window preprocessing for unsupported input or window geometry")
 
     for index, (start, stop, indices) in enumerate(window_plan(window, query.device)):
-        q = query[:, start:stop]
-        k = key if indices is None else key.index_select(1, indices)
-        v = value if indices is None else value.index_select(1, indices)
-        pooled = None
         if plan is not None and indices is not None:
-            query_blocks, key_pages = plan.windows[index]
-            pooled = (bank[query_blocks].unsqueeze(0), key_bank.index_select(0, key_pages).unsqueeze(0))
-        mask = _eagle_mask(q, k, indices, start, window, scale, sparsity, pooled)
+            job = plan.windows[index]
+            q = q_packed[job.query_rows].unsqueeze(0)
+            k = k_bank.index_select(0, job.key_rows).unsqueeze(0)
+            v = v_bank.index_select(0, job.key_rows).unsqueeze(0)
+            mask = masks[job.mask_index : job.mask_index + 1, :, : job.query_blocks, : job.key_blocks].contiguous()
+        else:
+            q = query[:, start:stop]
+            k = key if indices is None else key.index_select(1, indices)
+            v = value if indices is None else value.index_select(1, indices)
+            mask = _eagle_mask(q, k, indices, start, window, scale, sparsity)
         result, _ = eagle_attention(
             q[0].contiguous(),
             k[0].contiguous(),
