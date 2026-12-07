@@ -11,7 +11,7 @@ underlying provider and its hardware requirements.
 | --- | --- | --- |
 | B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default), `triton` (previous kernel), or `triton_page` (experimental). Unsupported packs use PyTorch. |
 | B2. Shared KV and block table | Already implemented. Ordered 128-token pages are deduplicated within a layer. | `vdn_npu_eagle_paged: true` or `vdn_npu_eagle_fused_pool: true` on eligible inputs. The ordinary per-window provider is the fallback. |
-| B3. Paged consumer | Already implemented. One call consumes sparse windows and the shared NPSD bank. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
+| B3. Paged consumer | Implemented. Checks the registered NPU kernel directly to support Python wheels without a paged wrapper. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
 | B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
 | B5. Restore and gate | Already implemented. The first eligible geometry is checked against the PyTorch implementation. | `vdn_npu_eagle_fused_postprocess: true` (default `false`). |
 | B6. Gate and communication padding | The existing restore kernel zeros sequence padding. A direct write into the reverse-Ulysses communication layout is pending C1. | The existing `vdn_npu_eagle_fused_postprocess` switch covers restore, gate and sequence padding. |
@@ -87,8 +87,12 @@ and the presence or absence of counts. NPU timing is pending.
 
 Set `vdn_npu_eagle_require_paged: true` together with
 `vdn_npu_eagle_paged: true` for a run that must reach the paged consumer.
-The first window dispatch checks the wrapper, operator registration,
-hardware, eager mode and page geometry before pack. Strict mode reports a
+The first window dispatch checks the NPU dispatcher registration,
+hardware, eager mode and page geometry before pack. A registered
+`torch.ops.mindiesd.eagle_block_sparse_attention_paged` with a `PrivateUse1`
+kernel is callable directly, including installations whose Python wheel
+lacks the convenience wrapper. A schema or Fake/Meta registration alone
+does not satisfy the check. Strict mode reports a
 failed prerequisite as an error. The default `false` logs the reason and
 uses the per-window path. CPU tests exercise both behaviors.
 

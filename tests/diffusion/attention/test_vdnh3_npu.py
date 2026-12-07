@@ -603,6 +603,42 @@ def test_paged_eagle_falls_back_before_pack(monkeypatch, reason):
     torch.testing.assert_close(out, _reference(q, k, v, window, 0.07), atol=0.005, rtol=0.01)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("registration", ["preloaded", "lazy", "schema_only", "missing"])
+def test_resolve_paged_eagle_uses_dispatcher_without_python_wrapper(monkeypatch, registration):
+    lib = torch.library.Library("vdn_paged_test", "FRAGMENT")
+    lib.define("eagle(Tensor query) -> Tensor")
+    if registration in ("preloaded", "lazy"):
+        lib.impl("eagle", lambda query: query, "PrivateUse1")
+    packet = torch.ops.vdn_paged_test.eagle
+    namespace = SimpleNamespace()
+    if registration in ("preloaded", "schema_only"):
+        namespace.eagle_block_sparse_attention_paged = packet
+    monkeypatch.setattr(torch.ops, "mindiesd", namespace)
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(is_current_stream_capturing=lambda: False, get_device_name=lambda _: "Ascend910B4"),
+        raising=False,
+    )
+    monkeypatch.setattr(vdnh3_npu, "eagle_preprocess_npu_supported", lambda *_: True)
+
+    def load_mindie():
+        if registration == "lazy":
+            namespace.eagle_block_sparse_attention_paged = packet
+        return SimpleNamespace()
+
+    load = Mock(side_effect=load_mindie)
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", load)
+    query = SimpleNamespace(requires_grad=False, device=SimpleNamespace(type="npu"))
+    op, reason = vdnh3_npu._resolve_paged_eagle(query, query, query)
+    if registration in ("preloaded", "lazy"):
+        assert op is packet.default and reason is None
+    else:
+        assert op is None and "has not registered the NPU kernel" in reason
+    assert load.call_count == int(registration in ("lazy", "missing"))
+
+
 @hardware_test(res={"npu": "A2"}, num_cards=1)
 @pytest.mark.parametrize("sparsity", [0.0, 0.8])
 def test_paged_eagle_npu_matches_per_window(monkeypatch, sparsity):
@@ -612,15 +648,21 @@ def test_paged_eagle_npu_matches_per_window(monkeypatch, sparsity):
     ops = pytest.importorskip("mindiesd.layers._custom_ops")
     if not HAS_TRITON or "910B4" not in torch.npu.get_device_name().upper():
         pytest.skip("Paged Eagle requires Triton Ascend and Ascend 910B4")
-    if not hasattr(ops, "eagle_block_sparse_attention_paged"):
-        pytest.skip("Paged Eagle requires MindIE-SD PR #930 and its Eagle OPP")
     window, (q, k, v) = _paged_window_inputs(torch.device("npu"))
-    paged = Mock(wraps=ops.eagle_block_sparse_attention_paged)
-    monkeypatch.setattr(ops, "eagle_block_sparse_attention_paged", paged)
+    native, reason = vdnh3_npu._resolve_paged_eagle(q, k, v)
+    if native is None:
+        pytest.skip(reason)
+    # Exercise a wheel that exposes the legacy wrapper only.
+    monkeypatch.setattr(
+        vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=ops.eagle_block_sparse_attention)
+    )
+    paged = Mock(wraps=vdnh3_npu._paged_eagle_window)
+    monkeypatch.setattr(vdnh3_npu, "_paged_eagle_window", paged)
     kwargs = dict(provider="eagle_bsa", softmax_scale=0.07, sparsity=sparsity)
     reference = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, **kwargs)
-    actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, eagle_paged=True, **kwargs)
+    actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, eagle_paged=True, eagle_require_paged=True, **kwargs)
     assert paged.call_count == 1
+    assert paged.call_args.args[5] is native
     torch.testing.assert_close(actual.cpu(), reference.cpu(), atol=0.01, rtol=0.01)
 
 

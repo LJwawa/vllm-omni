@@ -253,23 +253,36 @@ def _pack_eagle_plan(query, key, value, plan, backend, q_view, *, kv_head_major=
     return (query[plan.q_span] if use_view else q_packed), k_bank, v_bank
 
 
-def _paged_eagle_rejection(ops, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> str | None:
-    if not callable(getattr(ops, "eagle_block_sparse_attention_paged", None)):
-        return "MindIE-SD does not expose eagle_block_sparse_attention_paged"
+def _resolve_paged_eagle(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+) -> tuple[Callable[..., tuple[torch.Tensor, torch.Tensor]] | None, str | None]:
     if query.requires_grad or key.requires_grad or value.requires_grad:
-        return "paged Eagle requires inference tensors"
-    # The Torch paths also provide a CPU oracle for the provider contract.
+        return None, "paged Eagle requires inference tensors"
     if query.device.type == "cpu":
-        return None
+        # CPU tests supply a reference consumer for the packed provider contract.
+        reference = getattr(_mindie_ops(), "eagle_block_sparse_attention_paged", None)
+        if callable(reference):
+            return reference, None
+        return None, "no CPU reference consumer for paged Eagle"
     if not eagle_preprocess_npu_supported(query, key, value):
-        return "paged Eagle requires Triton Ascend and seven BF16 local heads of dimension 128"
+        return None, "paged Eagle requires Triton Ascend and seven BF16 local heads of dimension 128"
     if torch.npu.is_current_stream_capturing():
-        return "paged Eagle page-table validation requires an eager stream"
+        return None, "paged Eagle page-table validation requires an eager stream"
     if "910B4" not in torch.npu.get_device_name(query.device).upper():
-        return "the current MindIE paged Eagle contract targets Ascend 910B4"
-    if not hasattr(torch.ops.mindiesd, "eagle_block_sparse_attention_paged"):
-        return "the MindIE-SD plugin does not register the paged Eagle operator"
-    return None
+        return None, "the current MindIE paged Eagle contract targets Ascend 910B4"
+
+    paged = getattr(torch.ops.mindiesd, "eagle_block_sparse_attention_paged", None)
+    if paged is None:
+        try:
+            # Importing the package loads its dispatcher registrations.
+            _mindie_ops()
+        except ImportError as exc:
+            return None, f"could not load paged Eagle from MindIE-SD: {exc}"
+        paged = getattr(torch.ops.mindiesd, "eagle_block_sparse_attention_paged", None)
+    native = getattr(paged, "default", None)
+    if native is None or not torch._C._dispatch_has_kernel_for_dispatch_key(native.name(), "PrivateUse1"):
+        return None, "the MindIE-SD plugin has not registered the NPU kernel for eagle_block_sparse_attention_paged"
+    return native, None
 
 
 def _paged_eagle_window(
@@ -344,11 +357,10 @@ def _eagle_window(
 ):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
-    ops = _mindie_ops()
     key, value = key[:, : window.used], value[:, : window.used]
     if paged:
-        reason = _paged_eagle_rejection(ops, query, key, value)
-        if reason is None:
+        paged_attention, reason = _resolve_paged_eagle(query, key, value)
+        if paged_attention is not None:
             paged_plan = _eagle_preprocess_plan(window, query.device, True)
             if paged_plan is not None:
                 logger.info_once(
@@ -360,7 +372,7 @@ def _eagle_window(
                     value,
                     window,
                     paged_plan,
-                    ops.eagle_block_sparse_attention_paged,
+                    paged_attention,
                     scale,
                     sparsity,
                     fused_postprocess,
@@ -375,7 +387,7 @@ def _eagle_window(
         logger.warning_once("VDN Eagle uses per-window BSA because %s", reason)
         _record_eagle_engagement("paged_fallback")
 
-    eagle_attention = ops.eagle_block_sparse_attention
+    eagle_attention = _mindie_ops().eagle_block_sparse_attention
     restore_plan = _eagle_restore_plan(window, query.device) if fused_postprocess else None
     out = torch.zeros_like(query) if restore_plan is None else None
     sparse_outputs, dense_outputs = [], []

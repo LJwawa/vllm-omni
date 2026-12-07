@@ -123,6 +123,8 @@ plugin plus matching Eagle OPP from
 The native entry validates the page table on the host, so this route
 requires eager execution. An unavailable operator, unsupported device or
 geometry, or graph capture selects the per-window route and logs the reason.
+The provider calls the registered NPU operator directly, so a standalone
+Python wrapper is optional.
 For A/B tests that require paging, also set `vdn_npu_eagle_require_paged: true`
 to report those prerequisites as an error before pack.
 
