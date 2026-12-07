@@ -1,0 +1,12 @@
+--- a/vdn_lo_pinned.py
++++ b/vdn_lo_pinned.py
+@@ -76,7 +76,8 @@
+                 os.environ.get("K5_SP8_TARGETED_H2D_QUEUE") == "1"
+                 and index in self._targeted_queue_indexes
+             )
+-            if index != 0 and (queue_all or queue_target):
++            queue_fixed = index in getattr(self, '_fixed_queue_indexes', ())
++            if index != 0 and (queue_all or queue_target or queue_fixed):
+                 mark("lo_queue_submit", index=index)
+                 copy_persistent_weight(destination, source)
+             else:

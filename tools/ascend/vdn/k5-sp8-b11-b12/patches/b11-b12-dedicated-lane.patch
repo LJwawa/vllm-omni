@@ -1,0 +1,209 @@
+--- a/archive.sh
++++ b/archive.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ set -euo pipefail
+-private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-all-ranks-tools-01
++private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-dedicated-lane-tools-01
+ root=$(dirname "$private")
+ attempt=$1
+ [[ "$attempt" =~ ^K5-formal-api-step4-[0-9]+$ ]]
+--- a/capture.py
++++ b/capture.py
+@@ -216,10 +216,13 @@
+         for rank in range(8):
+             events = json.loads((directory / f"block9-timeline-rank{rank}.json").read_text())["events"]
+             targets = sorted(event["block"] for event in events if event["name"] == "lo_queue_submit")
+-            expected = ([11, 12] if enabled else []) + ([26] if rank in (6, 7) else [])
++            expected = [11, 12] + ([26] if rank in (6, 7) else [])
+             if targets != expected:
+                 raise ValueError(f"Unexpected prefetch routes in {directory.name} rank {rank}: {targets} != {expected}")
+-            observed[str(rank)] = targets
++            lane = sorted(event["block"] for event in events if event["name"] == "lo_b11_b12_dedicated_lane")
++            if lane != ([11, 12] if enabled else []):
++                raise ValueError(f"Unexpected dedicated lane use in {directory.name} rank {rank}: {lane}")
++            observed[str(rank)] = {"native": targets, "dedicated": lane}
+         (directory / "prefetch-route-check.json").write_text(json.dumps(observed, indent=2) + "\n")
+ 
+     series_parent = out
+--- a/run.sh
++++ b/run.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ set -euo pipefail
+-private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-all-ranks-tools-01
++private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-dedicated-lane-tools-01
+ root=$(dirname "$private")
+ attempt=$1
+ [[ "$attempt" =~ ^K5-formal-api-step4-[0-9]+$ ]]
+@@ -40,7 +40,7 @@
+ docker exec -e "K5_CAPTURE_ATTEMPT=$attempt" -e "K5_QUEUE_PERSISTENT_H2D_ACTIVE=${K5_QUEUE_PERSISTENT_H2D_ACTIVE:-0}" -e PYTHONDONTWRITEBYTECODE=1 \
+     -e "K5_NATIVE_TAIL_ACTIVE=${K5_NATIVE_TAIL_ACTIVE:-0}" \
+     -e "K5_COALESCE_LASER_GUARDS=${K5_COALESCE_LASER_GUARDS:-1}" -e "K5_NATIVE_HOT_ACTIVE=${K5_NATIVE_HOT_ACTIVE:-1}" -e "K5_CROSS_STEP_TRIGGER_BLOCK=${K5_CROSS_STEP_TRIGGER_BLOCK:-49}" -e "K5_CROSS_STEP_PREFETCH=${K5_CROSS_STEP_PREFETCH:-0}" -e "K5_NATIVE_BLOCK9_ACTIVE=${K5_NATIVE_BLOCK9_ACTIVE:-1}" -e K5_STATIC_VDN_BOUNDS=1 -e K5_LINEAR_PREP_WHILE_GUARD=0 -e K5_CACHE_PLACEMENT=all -e PYTHONPATH=/run-h3/vdn-dit-rsi-20261205 h3-nightly-prs-my3o0O \
+-    timeout --kill-after=40s 2520s python3 -u /run-h3/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-all-ranks-tools-01/capture.py \
++    timeout --kill-after=40s 2520s python3 -u /run-h3/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-dedicated-lane-tools-01/capture.py \
+     > "$out/controller.log" 2>&1
+ rc=$?
+ set -e
+--- a/serve.sh
++++ b/serve.sh
+@@ -2,7 +2,7 @@
+ set -eu
+ source /usr/local/Ascend/ascend-toolkit/set_env.sh
+ run=/run-h3/vdn-dit-rsi-20261205
+-private="$run/K5-framework-formal-b11-b12-all-ranks-tools-01"
++private="$run/K5-framework-formal-b11-b12-dedicated-lane-tools-01"
+ export PYTHONPATH="$run/runtime-init:$private/vendor:$run/K4-vdn-full-frontend-1008/model/vendor:$run/vendor:$private/source:$private:$run/K5-sp8:$run:${PYTHONPATH:-}"
+ export ASCEND_CUSTOM_OPP_PATH="$run/vendor/mindiesd/ops/vendors/customize_transformer:$run/vendor/mindiesd/ops/vendors/aie_ascendc:$run/vendor/mindiesd/ops/vendors/customize:$run/K4-vdn-full-frontend-1008/model/vendor/fla_npu/opp/vendors/fla_npu_transformer"
+ export VDN_STRICT_FP32=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+--- a/k5_formal_install.py
++++ b/k5_formal_install.py
+@@ -1,11 +1,14 @@
++from concurrent.futures import ThreadPoolExecutor
+ from contextlib import contextmanager
+ import os
+ from functools import wraps
+ from pathlib import Path
+ 
++import torch
+ import torch.distributed as dist
+ 
+ from check_dit_lo import attach_offload
++from frame_reduce_arrivals import mark
+ from frozen_adaln import FrozenAdaLN
+ from queued_weight_h2d import verify_persistent_sources
+ from prepare_weights import ADAPTER, BASE
+@@ -18,6 +21,34 @@
+ 
+ class PinnedFullVDNLayerOffloader(CrossStepFirstWeight, NativeTailHostStaging, VDNLayerOffloader):
+     use_pinned_sources = True
++    _lane_blocks = frozenset({10, 11})
++    _lane_executor = None
++    _lane_stream = None
++
++    def _uses_lane(self, index):
++        return index in self._lane_blocks and os.environ.get("K5_SP8_TARGETED_H2D_QUEUE") == "1"
++
++    def _submit(self, index):
++        if not self._uses_lane(index):
++            return super()._submit(index)
++        assert self._lane_executor is not None
++        mark("lo_submit_enter", index=index)
++        mark("lo_b11_b12_dedicated_lane", index=index)
++        self.futures[index] = self._lane_executor.submit(
++            self._prefetch, index, self.compute_done[index % self.num_slots],
++        )
++        mark("lo_submit_exit", index=index)
++
++    def _weight_copy_stream(self, index):
++        return self._lane_stream if self._uses_lane(index) else self.copy_stream
++
++    def _close_lane(self):
++        if self._lane_executor is not None:
++            self._lane_executor.shutdown(wait=True, cancel_futures=True)
++            self._lane_executor = None
++        if self._lane_stream is not None:
++            self._lane_stream.synchronize()
++            self._lane_stream = None
+ 
+     # Keep the same physical buffers for either logical rotation.
+     def activate(self):
+@@ -25,6 +56,14 @@
+         self.num_slots = 3
+         try:
+             super().activate()
++            if self._lane_executor is None:
++                self._lane_stream = torch.Stream(device=self.device)
++                self._lane_stream.wait_stream(self.copy_stream)
++                self._lane_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="b11-b12-weight-copy")
++                self._lane_executor.submit(torch.npu.set_device, self.device).result()
++        except BaseException:
++            self.deactivate()
++            raise
+         finally:
+             self.num_slots = logical_slots
+ 
+@@ -32,7 +71,10 @@
+         logical_slots = self.num_slots
+         self.num_slots = 3
+         try:
+-            super().deactivate()
++            try:
++                self._close_lane()
++            finally:
++                super().deactivate()
+         finally:
+             self.num_slots = logical_slots
+ 
+@@ -40,7 +82,10 @@
+         # Release GPU slots and wait for their consumers before reusing the
+         # same immutable, prechecked host allocations in the next request.
+         try:
+-            VDNLayerOffloader.deactivate(self)
++            try:
++                self._close_lane()
++            finally:
++                VDNLayerOffloader.deactivate(self)
+         finally:
+             self._carried_first = None
+ 
+@@ -81,9 +126,9 @@
+         f"lo={list(range(len(model.blocks)))}", flush=True,
+     )
+     offload._fixed_queue_indexes = (
+-        frozenset({25}) if dist.get_rank() in (6, 7) else frozenset()
++        offload._lane_blocks | ({25} if dist.get_rank() in (6, 7) else set())
+     )
+-    offload._targeted_queue_indexes = frozenset({10, 11})
++    offload._targeted_queue_indexes = frozenset()
+     attach_offload(model, offload)
+     model.post_load_weights()
+     from joint_replay import install as install_joint_replay
+--- a/vdn_lo_pinned.py
++++ b/vdn_lo_pinned.py
+@@ -61,14 +61,15 @@
+         if source is None:
+             return super()._prefetch(index, compute_done)
+         mark("lo_worker_enter", index=index)
+-        assert self.copy_stream is not None
++        copy_stream = self._weight_copy_stream(index)
++        assert copy_stream is not None
+         slot = index % self.num_slots
+         block = self.blocks[index]
+         ready = torch.Event(device=self.device)
+-        with self.copy_stream:
++        with copy_stream:
+             if compute_done is not None:
+-                self.copy_stream.wait_event(compute_done)
+-            mark("lo_h2d_start", device=True, index=index, stream=self.copy_stream)
++                copy_stream.wait_event(compute_done)
++            mark("lo_h2d_start", device=True, index=index, stream=copy_stream)
+             destination = self.gpu_slots[slot][: source.numel()]
+             # Keep the carried first block identical in both frozen arms.
+             queue_all = os.environ.get("K5_QUEUE_PERSISTENT_H2D_ACTIVE") == "1"
+@@ -82,11 +83,11 @@
+                 copy_persistent_weight(destination, source)
+             else:
+                 destination.copy_(source, non_blocking=True)
+-            mark("lo_h2d_end", device=True, index=index, stream=self.copy_stream)
++            mark("lo_h2d_end", device=True, index=index, stream=copy_stream)
+             for entry in block["parameters"]:
+                 self._convert_weight_layout(entry, self._block_tensor(entry, slot))
+-            mark("lo_layout_ready", device=True, index=index, stream=self.copy_stream)
+-            ready.record(self.copy_stream)
++            mark("lo_layout_ready", device=True, index=index, stream=copy_stream)
++            ready.record(copy_stream)
+         self.h2d_done[slot] = ready
+         self.stats["blocks_read"] += 1
+         mark("lo_worker_exit", index=index)
+--- a/frame_reduce_arrivals.py
++++ b/frame_reduce_arrivals.py
+@@ -27,7 +27,7 @@
+ # Include both sides of the Block 8 -> 9 boundary, with neighboring controls.
+ _watched = range(6, 13)
+ _prefetch_markers = frozenset((
+-    "lo_queue_submit",
++    "lo_queue_submit", "lo_b11_b12_dedicated_lane",
+     "layer_enter", "lo_submit_enter", "lo_worker_enter", "lo_h2d_start",
+     "lo_h2d_end", "lo_layout_ready", "lo_worker_exit", "lo_future_done",
+     "lo_weights_visible", "softmax_return_submit_enter", "linear_return_submit_enter",

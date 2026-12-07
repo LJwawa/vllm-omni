@@ -1,0 +1,28 @@
+{
+  "base": "K5-framework-formal-b11-b12-all-ranks-tools-01",
+  "candidate": "K5-framework-formal-b11-b12-dedicated-lane-tools-01",
+  "static_ast_check": true,
+  "expected_modes": {
+    "control": {
+      "native": "all ranks B11 and B12 plus r6/r7 B26",
+      "dedicated": []
+    },
+    "treatment": {
+      "native": "all ranks B11 and B12 plus r6/r7 B26",
+      "dedicated": [
+        11,
+        12
+      ]
+    }
+  },
+  "hashes": {
+    "archive-series.sh": "045fa35a132f8e7a580565c7f302bab1a3a59a57451f57f4c1a0c8ec8e4a9476",
+    "archive.sh": "9910e221ebd43971700805702a912d8dc322fe9e3687fa936e0ff92523723a0e",
+    "capture.py": "e7b7b05f04d439559be94c61111adbf1a44e717842a8ac135de95e27d2e94e58",
+    "run.sh": "a1a1258baf4ae25b15ae1f32c6b8585ac51cdda8d420aae1d0e15579280f09cf",
+    "serve.sh": "6795cdfdde7644e84358f7ce1133ef79f284f4d541cc438c1351f74cf015c220",
+    "k5_formal_install.py": "e03a69c6b2c91bdf00add71b07fe39c36f847979454b9ff9f3c922c674383af7",
+    "vdn_lo_pinned.py": "f064486a09986a89c7917c8ecf6ba52cf344778369cfbcf860bcb0bcfa388bba",
+    "frame_reduce_arrivals.py": "31436156341636e55a6d9323a87bf67f113ac290f6ee34d0abf3a2ba87d6fd2c"
+  }
+}

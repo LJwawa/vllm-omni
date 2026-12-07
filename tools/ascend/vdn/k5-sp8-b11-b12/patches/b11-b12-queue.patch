@@ -1,0 +1,90 @@
+--- a/k5_formal_install.py
++++ b/k5_formal_install.py
+@@ -83,7 +83,7 @@
+     offload._fixed_queue_indexes = (
+         frozenset({25}) if dist.get_rank() in (6, 7) else frozenset()
+     )
+-    offload._targeted_queue_indexes = (frozenset(range(22, 27)) if dist.get_rank() in (2, 3) else frozenset())
++    offload._targeted_queue_indexes = frozenset({10, 11})
+     attach_offload(model, offload)
+     model.post_load_weights()
+     from joint_replay import install as install_joint_replay
+--- a/capture.py
++++ b/capture.py
+@@ -211,6 +211,17 @@
+             raise ValueError(f"Inconsistent SP8 host backing for block {block}")
+     save("native-tail-placement.json", placements)
+     result.update(step=4, native_tail_extra_bytes=sum(p["bytes"] for p in placements))
++    def verify_prefetch_routes(directory, enabled):
++        observed = {}
++        for rank in range(8):
++            events = json.loads((directory / f"block9-timeline-rank{rank}.json").read_text())["events"]
++            targets = sorted(event["block"] for event in events if event["name"] == "lo_queue_submit")
++            expected = ([11, 12] if enabled else []) + ([26] if rank in (6, 7) else [])
++            if targets != expected:
++                raise ValueError(f"Unexpected prefetch routes in {directory.name} rank {rank}: {targets} != {expected}")
++            observed[str(rank)] = targets
++        (directory / "prefetch-route-check.json").write_text(json.dumps(observed, indent=2) + "\n")
++
+     series_parent = out
+     warmup_attempt = f"{attempt}0"
+     out = series_parent.parent / warmup_attempt
+@@ -226,7 +237,9 @@
+                 assert len(row["output"]) == 2
+                 exact[row["arm"]] += sum(output["exact"] for output in row["output"])
+         if exact != {"off": 64, "on": 64}:
+-            raise ValueError(f"Mid-block queue changed identical-input predictions: {exact}")
++            raise ValueError(f"B11 and B12 queue changed identical-input predictions: {exact}")
++        for sample, arm in enumerate(("off", "on", "on", "off", "on", "off", "off", "on")):
++            verify_prefetch_routes(replay / f"{sample:02d}-{arm}", arm == "on")
+         result["joint_exact_outputs"] = exact
+         result["joint_status"] = "paired_replay"
+         if (out / "step4-traces").exists():
+@@ -259,6 +272,7 @@
+                 paths = [series_parent / f"{prefix}-rank{rank}.json" for rank in range(8)]
+                 for path in paths:
+                     path.replace(out / path.name)
++            verify_prefetch_routes(out, bool(mode))
+             results.append({"attempt": child, "sample": sample, "midblock_native_prefetch": mode,
+                             "trace": trace.name, "request": record})
+             save("series-receipt.json", {"parent_attempt": attempt, **results[-1]})
+--- a/run.sh
++++ b/run.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ set -euo pipefail
+-private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-final-midblock-native-tools-03
++private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-all-ranks-tools-01
+ root=$(dirname "$private")
+ attempt=$1
+ [[ "$attempt" =~ ^K5-formal-api-step4-[0-9]+$ ]]
+@@ -40,7 +40,7 @@
+ docker exec -e "K5_CAPTURE_ATTEMPT=$attempt" -e "K5_QUEUE_PERSISTENT_H2D_ACTIVE=${K5_QUEUE_PERSISTENT_H2D_ACTIVE:-0}" -e PYTHONDONTWRITEBYTECODE=1 \
+     -e "K5_NATIVE_TAIL_ACTIVE=${K5_NATIVE_TAIL_ACTIVE:-0}" \
+     -e "K5_COALESCE_LASER_GUARDS=${K5_COALESCE_LASER_GUARDS:-1}" -e "K5_NATIVE_HOT_ACTIVE=${K5_NATIVE_HOT_ACTIVE:-1}" -e "K5_CROSS_STEP_TRIGGER_BLOCK=${K5_CROSS_STEP_TRIGGER_BLOCK:-49}" -e "K5_CROSS_STEP_PREFETCH=${K5_CROSS_STEP_PREFETCH:-0}" -e "K5_NATIVE_BLOCK9_ACTIVE=${K5_NATIVE_BLOCK9_ACTIVE:-1}" -e K5_STATIC_VDN_BOUNDS=1 -e K5_LINEAR_PREP_WHILE_GUARD=0 -e K5_CACHE_PLACEMENT=all -e PYTHONPATH=/run-h3/vdn-dit-rsi-20261205 h3-nightly-prs-my3o0O \
+-    timeout --kill-after=40s 2520s python3 -u /run-h3/vdn-dit-rsi-20261205/K5-framework-formal-final-midblock-native-tools-03/capture.py \
++    timeout --kill-after=40s 2520s python3 -u /run-h3/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-all-ranks-tools-01/capture.py \
+     > "$out/controller.log" 2>&1
+ rc=$?
+ set -e
+--- a/serve.sh
++++ b/serve.sh
+@@ -2,7 +2,7 @@
+ set -eu
+ source /usr/local/Ascend/ascend-toolkit/set_env.sh
+ run=/run-h3/vdn-dit-rsi-20261205
+-private="$run/K5-framework-formal-final-midblock-native-tools-03"
++private="$run/K5-framework-formal-b11-b12-all-ranks-tools-01"
+ export PYTHONPATH="$run/runtime-init:$private/vendor:$run/K4-vdn-full-frontend-1008/model/vendor:$run/vendor:$private/source:$private:$run/K5-sp8:$run:${PYTHONPATH:-}"
+ export ASCEND_CUSTOM_OPP_PATH="$run/vendor/mindiesd/ops/vendors/customize_transformer:$run/vendor/mindiesd/ops/vendors/aie_ascendc:$run/vendor/mindiesd/ops/vendors/customize:$run/K4-vdn-full-frontend-1008/model/vendor/fla_npu/opp/vendors/fla_npu_transformer"
+ export VDN_STRICT_FP32=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+--- a/archive.sh
++++ b/archive.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ set -euo pipefail
+-private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-final-midblock-native-tools-03
++private=/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-framework-formal-b11-b12-all-ranks-tools-01
+ root=$(dirname "$private")
+ attempt=$1
+ [[ "$attempt" =~ ^K5-formal-api-step4-[0-9]+$ ]]

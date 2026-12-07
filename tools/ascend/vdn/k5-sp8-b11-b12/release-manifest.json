@@ -1,0 +1,143 @@
+{
+  "tested_series": 111,
+  "overlay_name": "K5-framework-formal-b11-b12-dedicated-lane-tools-01",
+  "container_image": {
+    "reference": "quay.io/ascend/vllm-omni@sha256:2e9bb04c35f590c849234e44b0d6fff09a95cdef87578b04d9bf80232bb122f5",
+    "local_id": "sha256:479d92f182a9232c4d1e0dfc9b5690c4220e58dc41e7879a37b0a6d75965b592"
+  },
+  "request_fields": {
+    "width": 1344,
+    "height": 768,
+    "fps": 24,
+    "num_inference_steps": 8,
+    "seed": 1000,
+    "flow_shift": 12
+  },
+  "validation_step": 4,
+  "profiling_rank": 0,
+  "dependency_fingerprints": {
+    "probe": [
+      {
+        "path": "K5-framework-formal-b11-b12-dedicated-lane-tools-01/libweight_copy_probe.so",
+        "sha256": "92ae2c85da6008155c2edf3d4830bb42c2e562f22baac7ea9d3b306cbacf93fe",
+        "bytes": 15440
+      }
+    ],
+    "frontend": [
+      {
+        "path": "K5-framework-formal-b11-b12-dedicated-lane-tools-01/vendor/fla_npu/ops/vdn/_manual.py",
+        "sha256": "8a376fe5b019de8982157b65cd5bd09c5b53f2aee3b10ab65221e2aff616c866",
+        "bytes": 6780
+      },
+      {
+        "path": "K5-framework-formal-b11-b12-dedicated-lane-tools-01/vendor/fla_npu/ops/vdn/libvdn_pipeline_device.so",
+        "sha256": "fc0147d036599ba5bf7b284fc6f747dab30f051d9cc9e0e9a0eefa0437bfd4cb",
+        "bytes": 2463584
+      }
+    ],
+    "request": [
+      {
+        "path": "contract.json",
+        "sha256": "51657e872d4f74814c421ef7b6f14a119df3a6a3f7e05ba15042aabfdb24a153",
+        "bytes": 2727
+      },
+      {
+        "path": "prompt.txt",
+        "sha256": "ccbed80078468ed64ba9da71599cd64b17adc1eb073ebdef670dcd4cb89ef133",
+        "bytes": 1656
+      },
+      {
+        "path": "refs/astronaut.png",
+        "sha256": "88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5",
+        "bytes": 791555
+      },
+      {
+        "path": "refs/coffee.png",
+        "sha256": "cc02f8ca188b167c775a7101b5d767d1e71792cf762c33d6fa15a4599b5a8de7",
+        "bytes": 466706
+      },
+      {
+        "path": "refs/rocket.jpg",
+        "sha256": "c2dd0de7c538df8d111e479619b129464d0269d0ae5fd18ca91d33a7fdfea95c",
+        "bytes": 112525
+      },
+      {
+        "path": "refs/camera.png",
+        "sha256": "b0793d2adda0fa6ae899c03989482bff9a42d3d5690fc7e3648f2795d730c23a",
+        "bytes": 139512
+      }
+    ],
+    "base_tools": [
+      {
+        "path": "K5-sp8/check_dit_lo.py",
+        "sha256": "1540aeca9f30f0537af7c9dafc4cfc5b646ae8d868bb7735ac13079631266fd5",
+        "bytes": 8949
+      },
+      {
+        "path": "K5-sp8/frozen_adaln.py",
+        "sha256": "b88efcc69fc18fcf2ab1da8f4c57a1e9d8d06c1893a797052d211fa3106803f2",
+        "bytes": 4871
+      },
+      {
+        "path": "K5-sp8/prepare_weights.py",
+        "sha256": "e00b5b79e4bf5f964dff03e0b0a92ea3bd79ebbf08818150d3541fced27eaeef",
+        "bytes": 2165
+      },
+      {
+        "path": "K5-sp8/vdn_lo.py",
+        "sha256": "7522d3559a8bb984b1399a1f537c0ae06f3ec91615770715eeb2d0e26392c53f",
+        "bytes": 5622
+      },
+      {
+        "path": "K5-sp8/vdn_lo_resident.py",
+        "sha256": "53e433a8f4f1752c598ccfe0cb4e41a7d2f2a37fdb8ad5995c4b667c7a8a2a79",
+        "bytes": 4439
+      },
+      {
+        "path": "K5-sp8/vdn_w8a8.py",
+        "sha256": "23ce12068b662e6fedfba93f510bc8fbb6b698a3e896bbb2016c0529f2521716",
+        "bytes": 2947
+      },
+      {
+        "path": "validate_media.py",
+        "sha256": "a29fbd68896cfccbd48079fa623b7017ec2a4871a0b0ed1a9f696d13a4239fae",
+        "bytes": 1723
+      }
+    ]
+  },
+  "reference_source_hashes": {
+    "archive-series.sh": "045fa35a132f8e7a580565c7f302bab1a3a59a57451f57f4c1a0c8ec8e4a9476",
+    "archive.sh": "59660a6bfcdb776817acd57848237c5bbcb6e2b1c07ba99a9d77ca147632cba3",
+    "capture.py": "e7b7b05f04d439559be94c61111adbf1a44e717842a8ac135de95e27d2e94e58",
+    "cross_step_prefetch.py": "88157cdcd23d811e8ec6136d07d969585879508b02a9c244cfa431a23bd5f6a9",
+    "frame_reduce_arrivals.py": "31436156341636e55a6d9323a87bf67f113ac290f6ee34d0abf3a2ba87d6fd2c",
+    "joint_replay.py": "a8405c8b6b6c5d859fc222dd6e9f8f6934cd334738b00a2d0c1611e657112cca",
+    "k5_formal_install.py": "e03a69c6b2c91bdf00add71b07fe39c36f847979454b9ff9f3c922c674383af7",
+    "libweight_copy_probe.so": "92ae2c85da6008155c2edf3d4830bb42c2e562f22baac7ea9d3b306cbacf93fe",
+    "probe.cpp": "dbf85083df3f1cfb0e6453620daa98aaead1f1b7bf768be924d29dda859adc17",
+    "queued_weight_h2d.py": "17bbcf6f26357e6416b12782b7c5007ee98c3721177fffe27be2f2f625f4add5",
+    "run.sh": "a1a1258baf4ae25b15ae1f32c6b8585ac51cdda8d420aae1d0e15579280f09cf",
+    "serve.sh": "6795cdfdde7644e84358f7ce1133ef79f284f4d541cc438c1351f74cf015c220",
+    "source/rsi_observe.py": "17fe4739002c8a1403039d21f20a0f4b10d74c860636f24a182cfaf5578c87b5",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_laser_guard.py": "02957235a5ea7e0dea26afc708dc8d30395d0c35c7638ea8c703b336de1267df",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_npu.py": "494383fc90fa896f950fefcea4dd9057637753d77d2d4e8b271116efce6f450f",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_npu_rsi_tileq.py": "0624bda9bfec3b6c7ecdfaf692b9c07675ced41ab0b5d51f68310ec44f9d6a27",
+    "source/vllm_omni/diffusion/models/minimax_h3/file_backed_offload.py": "6de0dc7c30cf4148bfbb999dfd16ad6c07f334bc841fcfd7c4b902a4a0c212c9",
+    "source/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py": "a63a02cb23147291c5a7fdba303de6ad1a37ed13ce13cb4592c47d057468906c",
+    "source/vllm_omni/diffusion/models/minimax_h3/vdn_sp.py": "358423634faa6f3dd0e70ae3c9c41bde249aebc022ae833e7b0c5f23768a86d5",
+    "vdn_lo_numa_pinned.py": "73af8dbcb5d59c89d0a7d34ed9c0b2cfe4c06df10715200c5c34b34d8a8ddc9d",
+    "vdn_lo_pinned.py": "f064486a09986a89c7917c8ecf6ba52cf344778369cfbcf860bcb0bcfa388bba",
+    "vdn_lo_shared_pinned.py": "af400296aad256c6718b6b97c55e8b13c2d5c7cd5e1f1cf247d5a91270359cf6",
+    "vdn_lo_tail_native.py": "dc4d8063bec58287e8d8dc3f4e57b59c0929836c465fc2afa46bdf7687e7305a",
+    "vendor/fla_npu/ops/vdn/_manual.py": "8a376fe5b019de8982157b65cd5bd09c5b53f2aee3b10ab65221e2aff616c866",
+    "vendor/fla_npu/ops/vdn/libvdn_pipeline_device.so": "fc0147d036599ba5bf7b284fc6f747dab30f051d9cc9e0e9a0eefa0437bfd4cb",
+    "b11-b12-queue.patch": "b3db661004d6f01fad99c49944e43e9f87a72bbb674e8cbea85a11e2e81dbe9c",
+    "route-static-validation.json": "dc77ab08b18c9559d0d408fae2ecbed27fb0308b8e67a57a5a0609453ba2457c"
+  },
+  "formal_archive_sha256": {
+    "1111": "ec5b87b5239246fc773e9311956c7e5a42d944ed644c19bab10d0c772ffd43d1",
+    "1112": "297b1e495b5ced36f74b9dc2878dc450c7ad4f9fcc45a715c8b3b2dc30a72a5f",
+    "1113": "d9f62af0214a0631d9a5087e4bb07403d46af531c881e910fd92db577a4d3e2a",
+    "1114": "ef7d48d1564c5b74b0fcc8fcfdc579d326f2dc84b87715e9ae34d7e9c69c84c2"
+  }
+}

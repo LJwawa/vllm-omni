@@ -1,0 +1,271 @@
+{
+  "base": "/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-formal-aiv-final-framework-tools-01",
+  "static_bounds_overlay": "/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-formal-aiv-static-bounds-tools-01",
+  "experiment": "Independent worker and stream for B11 and B12 on every SP rank, fixed native submission in both arms",
+  "used_files": {
+    "archive-series.sh": "045fa35a132f8e7a580565c7f302bab1a3a59a57451f57f4c1a0c8ec8e4a9476",
+    "archive.sh": "59660a6bfcdb776817acd57848237c5bbcb6e2b1c07ba99a9d77ca147632cba3",
+    "capture.py": "e7b7b05f04d439559be94c61111adbf1a44e717842a8ac135de95e27d2e94e58",
+    "cross_step_prefetch.py": "88157cdcd23d811e8ec6136d07d969585879508b02a9c244cfa431a23bd5f6a9",
+    "frame_reduce_arrivals.py": "31436156341636e55a6d9323a87bf67f113ac290f6ee34d0abf3a2ba87d6fd2c",
+    "joint_replay.py": "a8405c8b6b6c5d859fc222dd6e9f8f6934cd334738b00a2d0c1611e657112cca",
+    "k5_formal_install.py": "e03a69c6b2c91bdf00add71b07fe39c36f847979454b9ff9f3c922c674383af7",
+    "libweight_copy_probe.so": "92ae2c85da6008155c2edf3d4830bb42c2e562f22baac7ea9d3b306cbacf93fe",
+    "probe.cpp": "dbf85083df3f1cfb0e6453620daa98aaead1f1b7bf768be924d29dda859adc17",
+    "queued_weight_h2d.py": "17bbcf6f26357e6416b12782b7c5007ee98c3721177fffe27be2f2f625f4add5",
+    "run.sh": "a1a1258baf4ae25b15ae1f32c6b8585ac51cdda8d420aae1d0e15579280f09cf",
+    "serve.sh": "6795cdfdde7644e84358f7ce1133ef79f284f4d541cc438c1351f74cf015c220",
+    "source/rsi_observe.py": "17fe4739002c8a1403039d21f20a0f4b10d74c860636f24a182cfaf5578c87b5",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_laser_guard.py": "02957235a5ea7e0dea26afc708dc8d30395d0c35c7638ea8c703b336de1267df",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_npu.py": "494383fc90fa896f950fefcea4dd9057637753d77d2d4e8b271116efce6f450f",
+    "source/vllm_omni/diffusion/attention/backends/vdnh3_npu_rsi_tileq.py": "0624bda9bfec3b6c7ecdfaf692b9c07675ced41ab0b5d51f68310ec44f9d6a27",
+    "source/vllm_omni/diffusion/models/minimax_h3/file_backed_offload.py": "6de0dc7c30cf4148bfbb999dfd16ad6c07f334bc841fcfd7c4b902a4a0c212c9",
+    "source/vllm_omni/diffusion/models/minimax_h3/pipeline_minimax_h3.py": "a63a02cb23147291c5a7fdba303de6ad1a37ed13ce13cb4592c47d057468906c",
+    "source/vllm_omni/diffusion/models/minimax_h3/vdn_sp.py": "358423634faa6f3dd0e70ae3c9c41bde249aebc022ae833e7b0c5f23768a86d5",
+    "vdn_lo_numa_pinned.py": "73af8dbcb5d59c89d0a7d34ed9c0b2cfe4c06df10715200c5c34b34d8a8ddc9d",
+    "vdn_lo_pinned.py": "f064486a09986a89c7917c8ecf6ba52cf344778369cfbcf860bcb0bcfa388bba",
+    "vdn_lo_shared_pinned.py": "af400296aad256c6718b6b97c55e8b13c2d5c7cd5e1f1cf247d5a91270359cf6",
+    "vdn_lo_tail_native.py": "dc4d8063bec58287e8d8dc3f4e57b59c0929836c465fc2afa46bdf7687e7305a",
+    "vendor/fla_npu/ops/vdn/_manual.py": "8a376fe5b019de8982157b65cd5bd09c5b53f2aee3b10ab65221e2aff616c866",
+    "vendor/fla_npu/ops/vdn/libvdn_pipeline_device.so": "fc0147d036599ba5bf7b284fc6f747dab30f051d9cc9e0e9a0eefa0437bfd4cb",
+    "b11-b12-queue.patch": "b3db661004d6f01fad99c49944e43e9f87a72bbb674e8cbea85a11e2e81dbe9c",
+    "route-static-validation.json": "dc77ab08b18c9559d0d408fae2ecbed27fb0308b8e67a57a5a0609453ba2457c"
+  },
+  "added_native_hot_replay": "/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-formal-aiv-native-hot-replay-tools-01",
+  "extra_validation": "A second request with frozen step 4 and balanced joint settings",
+  "validated_laser_guard_replay": "/data/codex-runs/h3-nightly-my3o0O/vdn-dit-rsi-20261205/K5-formal-aiv-coalesced-laser-guard-replay-tools-01",
+  "excluded_existing_result": "An independent captured rank0 Insight archive is retained from request 38.",
+  "paired_baseline": "K5-formal-aiv-final-joint-retry-tools-01",
+  "trial_hashes": {
+    "run.sh": "a1a1258baf4ae25b15ae1f32c6b8585ac51cdda8d420aae1d0e15579280f09cf",
+    "serve.sh": "6795cdfdde7644e84358f7ce1133ef79f284f4d541cc438c1351f74cf015c220",
+    "vdn_lo_tail_native.py": "dc4d8063bec58287e8d8dc3f4e57b59c0929836c465fc2afa46bdf7687e7305a",
+    "capture.py": "e7b7b05f04d439559be94c61111adbf1a44e717842a8ac135de95e27d2e94e58",
+    "archive.sh": "59660a6bfcdb776817acd57848237c5bbcb6e2b1c07ba99a9d77ca147632cba3",
+    "archive-series.sh": "045fa35a132f8e7a580565c7f302bab1a3a59a57451f57f4c1a0c8ec8e4a9476",
+    "k5_formal_install.py": "e03a69c6b2c91bdf00add71b07fe39c36f847979454b9ff9f3c922c674383af7",
+    "source/rsi_observe.py": "17fe4739002c8a1403039d21f20a0f4b10d74c860636f24a182cfaf5578c87b5",
+    "joint_replay.py": "a8405c8b6b6c5d859fc222dd6e9f8f6934cd334738b00a2d0c1611e657112cca",
+    "vdn_lo_pinned.py": "f064486a09986a89c7917c8ecf6ba52cf344778369cfbcf860bcb0bcfa388bba",
+    "archive-joint.sh": "a180b5044ef02c38d81ff64ac74bbbfd07a87f9eddb93c58432bbae4fcaf5a57",
+    "b11-b12-queue.patch": "b3db661004d6f01fad99c49944e43e9f87a72bbb674e8cbea85a11e2e81dbe9c",
+    "route-static-validation.json": "dc77ab08b18c9559d0d408fae2ecbed27fb0308b8e67a57a5a0609453ba2457c",
+    "frame_reduce_arrivals.py": "31436156341636e55a6d9323a87bf67f113ac290f6ee34d0abf3a2ba87d6fd2c"
+  },
+  "source_parent": "K5-framework-formal-b11-b12-all-ranks-tools-01",
+  "fixed_pairs": [
+    [
+      2,
+      3
+    ],
+    [
+      2,
+      5
+    ],
+    [
+      2,
+      6
+    ],
+    [
+      2,
+      26
+    ],
+    [
+      4,
+      3
+    ],
+    [
+      4,
+      6
+    ],
+    [
+      4,
+      26
+    ],
+    [
+      5,
+      3
+    ],
+    [
+      5,
+      6
+    ],
+    [
+      5,
+      26
+    ],
+    [
+      6,
+      3
+    ],
+    [
+      7,
+      3
+    ],
+    [
+      7,
+      6
+    ],
+    [
+      7,
+      26
+    ]
+  ],
+  "trial_pairs": [],
+  "vary": {
+    "features": [
+      "native_weights",
+      "static_windows",
+      "laser_readback",
+      "pinned_guard",
+      "b26_queue",
+      "lookahead"
+    ],
+    "cross_step_prefetch": false,
+    "persistent_h2d_all_ranks": false,
+    "physical_slots": 3,
+    "queued_rank_blocks": {
+      "0": [
+        11,
+        12
+      ],
+      "1": [
+        11,
+        12
+      ],
+      "2": [
+        11,
+        12
+      ],
+      "3": [
+        11,
+        12
+      ],
+      "4": [
+        11,
+        12
+      ],
+      "5": [
+        11,
+        12
+      ],
+      "6": [
+        11,
+        12,
+        26
+      ],
+      "7": [
+        11,
+        12,
+        26
+      ]
+    },
+    "fixed_framework": true,
+    "queued_rank_blocks_control": {
+      "0": [
+        11,
+        12
+      ],
+      "1": [
+        11,
+        12
+      ],
+      "2": [
+        11,
+        12
+      ],
+      "3": [
+        11,
+        12
+      ],
+      "4": [
+        11,
+        12
+      ],
+      "5": [
+        11,
+        12
+      ],
+      "6": [
+        11,
+        12,
+        26
+      ],
+      "7": [
+        11,
+        12,
+        26
+      ]
+    },
+    "midblock_native_prefetch": [
+      0,
+      1
+    ],
+    "dedicated_copy_lane_all_ranks": [
+      11,
+      12
+    ],
+    "same_native_route_both_arms": true
+  },
+  "reused_host_weights_in_series": true,
+  "paired_donor": "K5-framework-pair-first-two-native-queue-tools-01",
+  "hot_native_numa_fallback": "Nearest allowed node with capacity, shared by both arms",
+  "formal_warmup": {
+    "requests": 1,
+    "profile": false,
+    "initial_mode": 0
+  },
+  "rebase_parent": "K5-framework-formal-b11-b12-all-ranks-tools-01",
+  "recovery": "Aligned the warmed replay installer call with its three-argument implementation after startup failure.",
+  "predecessor_for_route_fix": "K5-framework-formal-final-midblock-native-tools-02",
+  "route_fix_validation": {
+    "candidate": "K5-framework-formal-b11-b12-all-ranks-tools-01",
+    "control": {
+      "6": [
+        26
+      ],
+      "7": [
+        26
+      ]
+    },
+    "treatment": {
+      "0": [
+        11,
+        12
+      ],
+      "1": [
+        11,
+        12
+      ],
+      "2": [
+        11,
+        12
+      ],
+      "3": [
+        11,
+        12
+      ],
+      "4": [
+        11,
+        12
+      ],
+      "5": [
+        11,
+        12
+      ],
+      "6": [
+        11,
+        12,
+        26
+      ],
+      "7": [
+        11,
+        12,
+        26
+      ]
+    },
+    "matrix_cases": 16,
+    "static": true,
+    "base": "K5-framework-formal-final-midblock-native-tools-03"
+  }
+}
