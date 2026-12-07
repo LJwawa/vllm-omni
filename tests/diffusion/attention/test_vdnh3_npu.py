@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -56,6 +57,39 @@ def _eagle(query, key, value, **kwargs):
     q, k, v = (x.transpose(0, 1).float() for x in (query, key, value))
     out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=kwargs["scale_value"])
     return out.transpose(0, 1).to(query.dtype), None
+
+
+def _paged_eagle_reference(**kwargs):
+    q, k, v = (kwargs[name] for name in ("query", "key", "value"))
+    table, masks = kwargs["block_table"], kwargs["block_sparse_mask"]
+    q_lengths, kv_lengths = kwargs["actual_seq_lengths"], kwargs["actual_seq_lengths_kv"]
+    assert kwargs["q_input_layout"] == "TND" and kwargs["kv_input_layout"] == "NPSD"
+    assert kwargs["block_shape"] == [128, 128] and kwargs["num_key_value_heads"] == k.size(0)
+    assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+    assert table.dtype == torch.int32 and masks.dtype == torch.int8
+    assert len(q_lengths) == len(kv_lengths) == table.size(0) == masks.size(0)
+    assert sum(q_lengths) == q.size(0)
+    offsets = torch.arange(128, dtype=torch.int32, device=q.device)
+    output = []
+    for job, (qs, kvs) in enumerate(zip(q.split(q_lengths), kv_lengths, strict=True)):
+        qb, kb = (len(qs) + 127) // 128, (kvs + 127) // 128
+        assert not masks[job, :, qb:, :].count_nonzero()
+        assert not masks[job, :, :, kb:].count_nonzero()
+        rows = (table[job, :kb, None] * 128 + offsets).flatten()[:kvs]
+        result, _ = _eagle(
+            qs,
+            k.index_select(1, rows).transpose(0, 1).contiguous(),
+            v.index_select(1, rows).transpose(0, 1).contiguous(),
+            q_input_layout="TND",
+            kv_input_layout="TND",
+            actual_seq_lengths=[len(qs)],
+            actual_seq_lengths_kv=[kvs],
+            block_sparse_mask=masks[job : job + 1, :, :qb, :kb],
+            block_shape=[128, 128],
+            scale_value=kwargs["scale_value"],
+        )
+        output.append(result)
+    return torch.cat(output), None
 
 
 def _laser(query, key, value, **kwargs):
@@ -196,17 +230,20 @@ def _shared_pool_inputs(device):
 
 
 @pytest.mark.cpu
-def test_eagle_pool_reuses_pages_and_excludes_tail_padding():
+@pytest.mark.parametrize("kv_head_major", [False, True])
+def test_eagle_pool_reuses_pages_and_excludes_tail_padding(kv_head_major):
     (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("cpu"))
-    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index)
+    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major)
+    assert k_bank.is_contiguous() and v_bank.is_contiguous()
+    kt, vt = (k_bank.transpose(0, 1), v_bank.transpose(0, 1)) if kv_head_major else (k_bank, v_bank)
     assert torch.equal(q_packed, q[5:])
-    assert torch.equal(k_bank[:128], k[page])
-    assert torch.equal(v_bank[128:130], v[199:201])
-    assert not torch.count_nonzero(k_bank[130:]) and not torch.count_nonzero(v_bank[130:])
-    actual = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records)
+    assert torch.equal(kt[:128], k[page])
+    assert torch.equal(vt[128:130], v[199:201])
+    assert not torch.count_nonzero(kt[130:]) and not torch.count_nonzero(vt[130:])
+    actual = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major)
     torch.testing.assert_close(torch.cat(actual), expected, atol=0, rtol=0)
-    torch.library.opcheck(pack_eagle_qkv, (q, k, v, plan.q_index, plan.k_index))
-    torch.library.opcheck(eagle_pool_blocks, (q_packed, k_bank, plan.q_records, plan.k_records))
+    torch.library.opcheck(pack_eagle_qkv, (q, k, v, plan.q_index, plan.k_index, kv_head_major))
+    torch.library.opcheck(eagle_pool_blocks, (q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major))
 
 
 @pytest.mark.cpu
@@ -228,20 +265,22 @@ def test_eagle_grouped_score_and_mask_counts():
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
-def test_eagle_pool_npu_matches_reference():
+@pytest.mark.parametrize("kv_head_major", [False, True])
+def test_eagle_pool_npu_matches_reference(kv_head_major):
     from vllm.triton_utils import HAS_TRITON
 
     pytest.importorskip("torch_npu")
     if not HAS_TRITON:
         pytest.skip("Triton Ascend is required")
     (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("npu"))
-    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index)
-    torch.testing.assert_close(k_bank[:128].cpu(), k.cpu()[page], atol=0, rtol=0)
-    assert not torch.count_nonzero(v_bank[130:].cpu())
-    first = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records))
+    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major)
+    kt, vt = (k_bank.transpose(0, 1), v_bank.transpose(0, 1)) if kv_head_major else (k_bank, v_bank)
+    torch.testing.assert_close(kt[:128].cpu(), k.cpu()[page], atol=0, rtol=0)
+    assert not torch.count_nonzero(vt[130:].cpu())
+    first = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major))
     torch.testing.assert_close(first.cpu(), expected, atol=0.00390625, rtol=0)
     for _ in range(2):
-        actual = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records))
+        actual = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major))
         torch.testing.assert_close(actual, first, atol=0, rtol=0)
 
 
@@ -355,6 +394,109 @@ def test_eagle_deferred_postprocess_window_dispatch(monkeypatch, fused_pool, ful
     assert len(calls) == 1
     assert bool(calls[0].attended.size(0)) is not full_cover
     assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+
+
+def _paged_window_inputs(device):
+    # Interior jobs have more visible KV rows than the first and last sparse
+    # jobs. Grouping puts the last sparse job before the interior ones.
+    window = VDNLayout(1039, 7, 133, 7, 1, 129, 0, 1, "both")
+    rng = torch.Generator().manual_seed(8)
+    tensors = torch.randint(-2, 3, (1, 1041, 21, 128), generator=rng).bfloat16().to(device)
+    return window, tensors.split(7, dim=2)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("sparsity", [0.0, 0.8])
+@pytest.mark.parametrize("fused_postprocess", [False, True])
+def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch, sparsity, fused_postprocess):
+    window, (q, k, v) = _paged_window_inputs(torch.device("cpu"))
+    plan = vdnh3_npu._eagle_preprocess_plan(window, q.device, True)
+    assert plan is not None
+    assert tuple(plan.windows) != tuple(sorted(plan.windows))
+    assert all(job.key_rows is None for job in plan.windows.values())
+    gate = torch.full((q.size(1), 7), 0.25, dtype=q.dtype) if fused_postprocess else None
+    ops = SimpleNamespace(eagle_block_sparse_attention=_eagle)
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: ops)
+    reference = vdnh3_npu.vdn_window_attention_npu(
+        q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, sparsity=sparsity
+    )
+    if gate is not None:
+        reference[:, : window.used] *= gate[None, : window.used, :, None]
+    paged = Mock(side_effect=_paged_eagle_reference)
+    eager = Mock(side_effect=AssertionError("unexpected per-window Eagle invocation"))
+    ops.eagle_block_sparse_attention_paged = paged
+    ops.eagle_block_sparse_attention = eager
+
+    def exact_flash(query, key, value, scale):
+        qh, kh, vh = (tensor.transpose(1, 2).float() for tensor in (query, key, value))
+        return F.scaled_dot_product_attention(qh, kh, vh, scale=scale).transpose(1, 2).to(query.dtype)
+
+    flash = Mock(side_effect=exact_flash)
+    monkeypatch.setattr(vdnh3_npu, "_flash_window_attention", flash)
+    actual = vdnh3_npu.vdn_window_attention_npu(
+        q,
+        k,
+        v,
+        window,
+        provider="eagle_bsa",
+        softmax_scale=0.07,
+        sparsity=sparsity,
+        eagle_paged=True,
+        eagle_fused_postprocess=fused_postprocess,
+        vdn_softmax_gate=gate,
+    )
+    assert paged.call_count == 1 and flash.call_count == 2 and eager.call_count == 0
+    kwargs = paged.call_args.kwargs
+    assert kwargs["block_table"] is plan.block_table
+    assert kwargs["key"].shape == (7, plan.k_index.numel(), 128)
+    assert sum(kwargs["actual_seq_lengths_kv"]) > kwargs["key"].size(1)
+    for start, stop, keys in window_plan(window, q.device):
+        # Dense Flash and masked Eagle can round differently. Sparse rows
+        # use the same reference consumer and must match exactly.
+        atol = 0.00390625 if keys is None else 0
+        torch.testing.assert_close(actual[:, start:stop], reference[:, start:stop], atol=atol, rtol=0)
+    assert not actual[:, window.used :].count_nonzero()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reason", ["missing", "geometry"])
+def test_paged_eagle_falls_back_before_pack(monkeypatch, reason):
+    window, (q, k, v) = _paged_window_inputs(torch.device("cpu"))
+    eager = Mock(side_effect=_eagle)
+    ops = SimpleNamespace(eagle_block_sparse_attention=eager)
+    if reason == "geometry":
+        ops.eagle_block_sparse_attention_paged = Mock(side_effect=AssertionError("unexpected paged invocation"))
+        monkeypatch.setattr(vdnh3_npu, "_eagle_preprocess_plan", lambda *args: None)
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: ops)
+    pack = Mock(side_effect=AssertionError("unexpected paged pack"))
+    monkeypatch.setattr(vdnh3_npu, "pack_eagle_qkv", pack)
+    out = vdnh3_npu.vdn_window_attention_npu(
+        q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, eagle_paged=True
+    )
+    pack.assert_not_called()
+    assert eager.call_count == len(window_plan(window, q.device))
+    torch.testing.assert_close(out, _reference(q, k, v, window, 0.07), atol=0.005, rtol=0.01)
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+@pytest.mark.parametrize("sparsity", [0.0, 0.8])
+def test_paged_eagle_npu_matches_per_window(monkeypatch, sparsity):
+    from vllm.triton_utils import HAS_TRITON
+
+    pytest.importorskip("torch_npu")
+    ops = pytest.importorskip("mindiesd.layers._custom_ops")
+    if not HAS_TRITON or "910B4" not in torch.npu.get_device_name().upper():
+        pytest.skip("Paged Eagle requires Triton Ascend and Ascend 910B4")
+    if not hasattr(ops, "eagle_block_sparse_attention_paged"):
+        pytest.skip("Paged Eagle requires MindIE-SD PR #930 and its Eagle OPP")
+    window, (q, k, v) = _paged_window_inputs(torch.device("npu"))
+    paged = Mock(wraps=ops.eagle_block_sparse_attention_paged)
+    monkeypatch.setattr(ops, "eagle_block_sparse_attention_paged", paged)
+    kwargs = dict(provider="eagle_bsa", softmax_scale=0.07, sparsity=sparsity)
+    reference = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, **kwargs)
+    actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, eagle_paged=True, **kwargs)
+    assert paged.call_count == 1
+    torch.testing.assert_close(actual.cpu(), reference.cpu(), atol=0.01, rtol=0.01)
 
 
 @pytest.mark.cpu

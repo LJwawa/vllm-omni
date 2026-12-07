@@ -96,6 +96,25 @@ use torch NPU primitives. Identical legal K/V pages are packed and pooled once,
 and each window reads its rows and mask for the TND Eagle consumer. Larger
 plans and other head geometries use per-window preprocessing.
 
+Set `vdn_npu_eagle_paged: true` to pass all sparse windows in one call to
+`eagle_block_sparse_attention_paged`. Triton packs the shared K/V directly to
+head-contiguous NPSD storage. The paged kernel receives the INT32 page table
+and true per-window lengths. Dense prefix and anchor windows use FlashAttention.
+`vdn_npu_sparsity: 0.0` keeps every legal block for numerical validation.
+
+The paged route requires Ascend 910B4, Triton Ascend and the MindIE-SD
+plugin plus matching Eagle OPP from
+[MindIE-SD PR #930](https://gitcode.com/Ascend/MindIE-SD/pull/930).
+The native entry validates the page table on the host, so this route
+requires eager execution. An unavailable operator, unsupported device or
+geometry, or graph capture selects the per-window route and logs the reason.
+
+Example using the exact window mask and fused output restoration:
+
+```bash
+--diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"eagle_bsa","vdn_npu_sparsity":0.0,"vdn_npu_eagle_paged":true,"vdn_npu_eagle_fused_postprocess":true}}}'
+```
+
 Set `vdn_npu_eagle_fused_postprocess: true` for deferred output restoration.
 Eagle collects window outputs before restoring natural token order, applying
 the BF16 softmax gate and zeroing padding. The Triton Ascend path fuses these

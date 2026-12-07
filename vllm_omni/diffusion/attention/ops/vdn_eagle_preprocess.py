@@ -22,7 +22,7 @@ _VECTOR_CORES = 40
 class EagleJob:
     mask_index: int
     query_rows: slice
-    key_rows: torch.Tensor
+    key_rows: torch.Tensor | None
     query_blocks: int
     key_blocks: int
 
@@ -37,6 +37,8 @@ class EaglePreprocessPlan:
     block_table: torch.Tensor
     protection: torch.Tensor
     score_elements: int
+    query_lengths: tuple[int, ...]
+    key_lengths: tuple[int, ...]
     windows: dict[int, EagleJob]
 
 
@@ -45,6 +47,8 @@ def plan_eagle_preprocess(
     used: int,
     device: torch.device,
     protected_blocks: Callable[[torch.Tensor, int, int], torch.Tensor],
+    *,
+    paged: bool = False,
 ) -> EaglePreprocessPlan | None:
     """Group compatible jobs and intern ordered key pages using only CPU geometry."""
     if not 0 < used < 2**31:
@@ -101,8 +105,10 @@ def plan_eagle_preprocess(
     page_offsets = torch.arange(BLOCK_SIZE, dtype=torch.int32)
     planned_windows = {}
     for index, job, q_slice, kv_len, qb, kb in window_data:
-        key_rows = (block_table[job, :kb, None] * BLOCK_SIZE + page_offsets).flatten()[:kv_len]
-        planned_windows[index] = EagleJob(job, q_slice, key_rows.to(device), qb, kb)
+        key_rows = None
+        if not paged:
+            key_rows = (block_table[job, :kb, None] * BLOCK_SIZE + page_offsets).flatten()[:kv_len].to(device)
+        planned_windows[index] = EagleJob(job, q_slice, key_rows, qb, kb)
     return EaglePreprocessPlan(
         torch.tensor(q_index, dtype=torch.int32, device=device),
         torch.tensor(k_index, dtype=torch.int32, device=device),
@@ -112,6 +118,8 @@ def plan_eagle_preprocess(
         block_table.to(device),
         protection.to(device),
         score_elements,
+        tuple(q_slice.stop - q_slice.start for _, _, q_slice, _, _, _ in window_data),
+        tuple(kv_len for _, _, _, kv_len, _, _ in window_data),
         planned_windows,
     )
 
@@ -149,6 +157,7 @@ if HAS_TRITON:
         k_rows,
         q_tiles,
         total_tiles,
+        kv_head_major: tl.constexpr,
         grid_size: tl.constexpr,
         tile_rows: tl.constexpr,
         tile_channels: tl.constexpr,
@@ -178,13 +187,18 @@ if HAS_TRITON:
                 keep = valid[:, None] & (head[None, :] < 7)
                 k_data = tl.load(key + k_offset, keep, other=0)
                 v_data = tl.load(value + v_offset, keep, other=0)
-                dest_offset = dest[:, None] * 896 + channel[None, :]
+                if kv_head_major:
+                    dest_offset = head[None, :] * k_rows * 128 + dest[:, None] * 128 + dim[None, :]
+                else:
+                    dest_offset = dest[:, None] * 896 + channel[None, :]
                 write = (dest[:, None] < k_rows) & (head[None, :] < 7)
                 tl.store(k_out + dest_offset, k_data, write)
                 tl.store(v_out + dest_offset, v_data, write)
 
     @triton.jit
-    def _pool_eagle_tile(source, records, output, task, tile_channels: tl.constexpr):
+    def _pool_eagle_tile(
+        source, records, output, task, source_rows, head_major: tl.constexpr, tile_channels: tl.constexpr
+    ):
         begin = tl.load(records + task * 2)
         length = tl.load(records + task * 2 + 1)
         channel = tl.arange(0, tile_channels)
@@ -194,11 +208,13 @@ if HAS_TRITON:
             valid = row < length
             # Masking the load alone can still compute an invalid address on Ascend.
             safe_row = begin + tl.where(valid, row, 0)
-            values = tl.load(
-                source + safe_row[:, None] * 896 + channel[None, :],
-                valid[:, None] & (channel[None, :] < 896),
-                other=0,
-            )
+            if head_major:
+                offsets = (
+                    (channel[None, :] // 128) * source_rows * 128 + safe_row[:, None] * 128 + channel[None, :] % 128
+                )
+            else:
+                offsets = safe_row[:, None] * 896 + channel[None, :]
+            values = tl.load(source + offsets, valid[:, None] & (channel[None, :] < 896), other=0)
             acc += tl.sum(values.to(tl.float32), axis=0)
         tl.store(output + task * 896 + channel, acc / length.to(tl.float32), channel < 896)
 
@@ -212,30 +228,38 @@ if HAS_TRITON:
         k_pool,
         q_blocks,
         total_blocks,
+        key_rows,
+        kv_head_major: tl.constexpr,
         grid_size: tl.constexpr,
         tile_channels: tl.constexpr,
     ):
         for task in range(tl.program_id(0), total_blocks, grid_size):
             if task < q_blocks:
-                _pool_eagle_tile(query, q_records, q_pool, task, tile_channels)
+                _pool_eagle_tile(query, q_records, q_pool, task, 0, False, tile_channels)
             else:
-                _pool_eagle_tile(key, k_records, k_pool, task - q_blocks, tile_channels)
+                _pool_eagle_tile(key, k_records, k_pool, task - q_blocks, key_rows, kv_head_major, tile_channels)
 
 
 @torch.library.custom_op("vllm_omni::pack_eagle_qkv", mutates_args=())
 def pack_eagle_qkv(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, q_index: torch.Tensor, k_index: torch.Tensor
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    q_index: torch.Tensor,
+    k_index: torch.Tensor,
+    kv_head_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack sparse queries and physical KV pages in contiguous TND for the Eagle consumer."""
+    """Pack TND queries and KV in TND or head-contiguous NPSD."""
     if not eagle_preprocess_npu_supported(query, key, value) or not query.size(0) == key.size(0) == value.size(0):
         invalid = k_index < 0
         safe = k_index.clamp_min(0)
-        return (
-            query.index_select(0, q_index),
-            key.index_select(0, safe).masked_fill_(invalid[:, None, None], 0),
-            value.index_select(0, safe).masked_fill_(invalid[:, None, None], 0),
-        )
-    q_out, k_out, v_out = _pack_shapes(query, key, value, q_index, k_index)
+        packed_key = key.index_select(0, safe).masked_fill_(invalid[:, None, None], 0)
+        packed_value = value.index_select(0, safe).masked_fill_(invalid[:, None, None], 0)
+        if kv_head_major:
+            packed_key = packed_key.transpose(0, 1).contiguous()
+            packed_value = packed_value.transpose(0, 1).contiguous()
+        return query.index_select(0, q_index), packed_key, packed_value
+    q_out, k_out, v_out = _pack_shapes(query, key, value, q_index, k_index, kv_head_major)
     tile_rows = 8
     q_tiles, k_tiles = triton.cdiv(q_index.numel(), tile_rows), triton.cdiv(k_index.numel(), tile_rows)
     grid = min(_VECTOR_CORES, q_tiles + k_tiles)
@@ -256,6 +280,7 @@ def pack_eagle_qkv(
         k_index.numel(),
         q_tiles,
         q_tiles + k_tiles,
+        kv_head_major,
         grid,
         tile_rows,
         1024,
@@ -265,12 +290,21 @@ def pack_eagle_qkv(
 
 @pack_eagle_qkv.register_fake
 def _pack_shapes(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, q_index: torch.Tensor, k_index: torch.Tensor
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    q_index: torch.Tensor,
+    k_index: torch.Tensor,
+    kv_head_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def kv_shape(tensor: torch.Tensor) -> tuple[int, int, int]:
+        heads, dim = tensor.shape[1:]
+        return (heads, k_index.numel(), dim) if kv_head_major else (k_index.numel(), heads, dim)
+
     return (
         query.new_empty((q_index.numel(), *query.shape[1:])),
-        key.new_empty((k_index.numel(), *key.shape[1:])),
-        value.new_empty((k_index.numel(), *value.shape[1:])),
+        key.new_empty(kv_shape(key)),
+        value.new_empty(kv_shape(value)),
     )
 
 
@@ -291,23 +325,48 @@ def _pool_reference(source: torch.Tensor, records: torch.Tensor) -> torch.Tensor
 
 @torch.library.custom_op("vllm_omni::eagle_pool_blocks", mutates_args=())
 def eagle_pool_blocks(
-    query: torch.Tensor, key: torch.Tensor, q_records: torch.Tensor, k_records: torch.Tensor
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_records: torch.Tensor,
+    k_records: torch.Tensor,
+    kv_head_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Reduce whole packed Q and K blocks in FP32, using their actual lengths."""
-    if not (eagle_preprocess_npu_supported(query, key, key) and query.is_contiguous() and key.is_contiguous()):
-        return _pool_reference(query, q_records), _pool_reference(key, k_records)
-    q_pool, k_pool = _pool_shapes(query, key, q_records, k_records)
+    key_tnd = key.transpose(0, 1) if kv_head_major else key
+    if not (eagle_preprocess_npu_supported(query, key_tnd, key_tnd) and query.is_contiguous() and key.is_contiguous()):
+        return _pool_reference(query, q_records), _pool_reference(key_tnd, k_records)
+    q_pool, k_pool = _pool_shapes(query, key, q_records, k_records, kv_head_major)
     tasks = q_records.size(0) + k_records.size(0)
     grid = min(_VECTOR_CORES, tasks)
-    _eagle_pool_kernel[(grid,)](query, key, q_records, k_records, q_pool, k_pool, q_records.size(0), tasks, grid, 1024)
+    _eagle_pool_kernel[(grid,)](
+        query,
+        key,
+        q_records,
+        k_records,
+        q_pool,
+        k_pool,
+        q_records.size(0),
+        tasks,
+        key_tnd.size(0),
+        kv_head_major,
+        grid,
+        1024,
+    )
     return q_pool, k_pool
 
 
 @eagle_pool_blocks.register_fake
 def _pool_shapes(
-    query: torch.Tensor, key: torch.Tensor, q_records: torch.Tensor, k_records: torch.Tensor
+    query: torch.Tensor,
+    key: torch.Tensor,
+    q_records: torch.Tensor,
+    k_records: torch.Tensor,
+    kv_head_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return query.new_empty((q_records.size(0), *query.shape[1:])), key.new_empty((k_records.size(0), *key.shape[1:]))
+    key_heads = key.size(0 if kv_head_major else 1)
+    return query.new_empty((q_records.size(0), *query.shape[1:])), key.new_empty(
+        (k_records.size(0), key_heads, key.size(2))
+    )
 
 
 def _score_groups(groups: list[int]) -> Iterator[tuple[int, int, int, int, int, int]]:

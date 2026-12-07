@@ -217,19 +217,23 @@ class VDNAttentionImpl(FlashAttentionImpl):
         sparsity = options.pop("vdn_npu_sparsity", None)
         eagle_fused_pool = options.pop("vdn_npu_eagle_fused_pool", False)
         eagle_fused_postprocess = options.pop("vdn_npu_eagle_fused_postprocess", False)
+        eagle_paged = options.pop("vdn_npu_eagle_paged", False)
         if (
-            provider is not None or sparsity is not None or eagle_fused_pool or eagle_fused_postprocess
+            provider is not None or sparsity is not None or eagle_fused_pool or eagle_fused_postprocess or eagle_paged
         ) and not current_omni_platform.is_npu():
             raise ValueError("VDN NPU provider options require an Ascend NPU")
         if not isinstance(eagle_fused_pool, bool) or (eagle_fused_pool and provider != "eagle_bsa"):
             raise ValueError("vdn_npu_eagle_fused_pool is a boolean option for the eagle_bsa provider")
         if not isinstance(eagle_fused_postprocess, bool) or (eagle_fused_postprocess and provider != "eagle_bsa"):
             raise ValueError("vdn_npu_eagle_fused_postprocess is a boolean option for the eagle_bsa provider")
+        if not isinstance(eagle_paged, bool) or (eagle_paged and provider != "eagle_bsa"):
+            raise ValueError("vdn_npu_eagle_paged is a boolean option for the eagle_bsa provider")
         super().__init__(*args, backend_kwargs=options or None, **kwargs)
         self._vdn_npu_provider = provider or "laser"
         self._vdn_npu_sparsity = float(sparsity or 0.0)
         self._vdn_npu_eagle_fused_pool = eagle_fused_pool
         self._vdn_npu_eagle_fused_postprocess = eagle_fused_postprocess
+        self._vdn_npu_eagle_paged = eagle_paged
 
     def forward_npu(
         self,
@@ -273,6 +277,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             eagle_fused_pool=self._vdn_npu_eagle_fused_pool,
             eagle_fused_postprocess=self._vdn_npu_eagle_fused_postprocess,
             vdn_softmax_gate=extra.get(VDN_SOFTMAX_GATE_KEY),
+            eagle_paged=self._vdn_npu_eagle_paged,
         )
 
     def _dense(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:

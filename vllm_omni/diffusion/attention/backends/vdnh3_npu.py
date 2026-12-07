@@ -5,6 +5,7 @@
 import atexit
 import logging
 import math
+from collections.abc import Callable
 from functools import lru_cache, partial
 
 import torch
@@ -19,6 +20,7 @@ from vllm_omni.diffusion.attention.ops.vdn_eagle_postprocess import (
     EagleRestorePlan,
     plan_eagle_restore,
     postprocess_eagle,
+    restore_eagle_reference,
 )
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import BLOCK_SIZE as _EAGLE_BLOCK_SIZE
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
@@ -38,9 +40,13 @@ _LASER_MAX_RETRIES = 4
 
 
 @lru_cache(maxsize=16)
-def _eagle_preprocess_plan(window: VDNLayout, device: torch.device) -> EaglePreprocessPlan | None:
+def _eagle_preprocess_plan(window: VDNLayout, device: torch.device, paged: bool = False) -> EaglePreprocessPlan | None:
     return plan_eagle_preprocess(
-        window_plan(window, torch.device("cpu")), window.used, device, partial(_eagle_protection, window=window)
+        window_plan(window, torch.device("cpu")),
+        window.used,
+        device,
+        partial(_eagle_protection, window=window),
+        paged=paged,
     )
 
 
@@ -48,12 +54,33 @@ atexit.register(_eagle_preprocess_plan.cache_clear)
 
 
 @lru_cache(maxsize=16)
-def _eagle_restore_plan(window: VDNLayout, device: torch.device) -> EagleRestorePlan:
-    spans = [(start, stop, indices is None) for start, stop, indices in window_plan(window, torch.device("cpu"))]
+def _eagle_restore_plan(window: VDNLayout, device: torch.device, packed_jobs: tuple[int, ...] = ()) -> EagleRestorePlan:
+    windows = window_plan(window, torch.device("cpu"))
+    if packed_jobs:
+        # Sparse output follows the same grouped job order as the packed Q,
+        # while dense output follows the original order of its own spans.
+        spans = [(start, stop, True) for start, stop, indices in windows if indices is None]
+        spans.extend((windows[job][0], windows[job][1], False) for job in packed_jobs)
+    else:
+        spans = [(start, stop, indices is None) for start, stop, indices in windows]
     return plan_eagle_restore(spans, window.used, device)
 
 
 atexit.register(_eagle_restore_plan.cache_clear)
+
+
+@lru_cache(maxsize=16)
+def _eagle_paged_full_mask(window: VDNLayout, device: torch.device, heads: int) -> torch.Tensor:
+    plan = _eagle_preprocess_plan(window, device, True)
+    assert plan is not None
+    jobs, qmax, kmax = plan.protection.shape
+    mask = torch.zeros((jobs, heads, qmax, kmax), dtype=torch.int8, device="cpu")
+    for job in plan.windows.values():
+        mask[job.mask_index, :, : job.query_blocks, : job.key_blocks] = 1
+    return mask.to(device)
+
+
+atexit.register(_eagle_paged_full_mask.cache_clear)
 
 
 def _mindie_ops():
@@ -170,14 +197,120 @@ def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
     return selected.to(torch.int8).contiguous()
 
 
-def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_postprocess, softmax_gate):
+def _flash_window_attention(query, key, value, scale):
+    logger.debug("VDN Flash BSND Q/KV lengths: %d/%d", query.shape[1], key.shape[1])
+    return FlashAttentionImpl._npu_fusion_attention(
+        query, key, value, atten_mask=None, sparse_mode=0, softmax_scale=scale
+    )
+
+
+def _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, *, kv_head_major=False):
+    q_pool, k_pool = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major)
+    scores = eagle_grouped_score(q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements)
+    masks, _ = eagle_select_mask(scores, plan.protection, plan.groups, q_packed.shape[1], sparsity)
+    return masks
+
+
+def _paged_eagle_rejection(ops, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> str | None:
+    if not callable(getattr(ops, "eagle_block_sparse_attention_paged", None)):
+        return "MindIE-SD does not expose eagle_block_sparse_attention_paged"
+    if query.requires_grad or key.requires_grad or value.requires_grad:
+        return "paged Eagle requires inference tensors"
+    # The Torch paths also provide a CPU oracle for the provider contract.
+    if query.device.type == "cpu":
+        return None
+    if not eagle_preprocess_npu_supported(query, key, value):
+        return "paged Eagle requires Triton Ascend and seven BF16 local heads of dimension 128"
+    if torch.npu.is_current_stream_capturing():
+        return "paged Eagle page-table validation requires an eager stream"
+    if "910B4" not in torch.npu.get_device_name(query.device).upper():
+        return "the current MindIE paged Eagle contract targets Ascend 910B4"
+    if not hasattr(torch.ops.mindiesd, "eagle_block_sparse_attention_paged"):
+        return "the MindIE-SD plugin does not register the paged Eagle operator"
+    return None
+
+
+def _paged_eagle_window(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    window: VDNLayout,
+    plan: EaglePreprocessPlan,
+    paged_attention: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    scale: float,
+    sparsity: float,
+    fused_postprocess: bool,
+    softmax_gate: torch.Tensor | None,
+) -> torch.Tensor:
+    q_packed, k_bank, v_bank = pack_eagle_qkv(
+        query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index, kv_head_major=True
+    )
+    heads = q_packed.shape[1]
+    masks = (
+        _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, kv_head_major=True)
+        if sparsity
+        else _eagle_paged_full_mask(window, query.device, heads)
+    )
+    attended, _ = paged_attention(
+        query=q_packed,
+        key=k_bank,
+        value=v_bank,
+        block_sparse_mask=masks,
+        block_table=plan.block_table,
+        block_shape=[_EAGLE_BLOCK_SIZE, _EAGLE_BLOCK_SIZE],
+        q_input_layout="TND",
+        kv_input_layout="NPSD",
+        num_key_value_heads=k_bank.shape[0],
+        scale_value=scale,
+        actual_seq_lengths=list(plan.query_lengths),
+        actual_seq_lengths_kv=list(plan.key_lengths),
+    )
+    dense_outputs = [
+        _flash_window_attention(query[:, start:stop], key, value, scale).squeeze(0)
+        for start, stop, indices in window_plan(window, torch.device("cpu"))
+        if indices is None
+    ]
+    dense = torch.cat(dense_outputs) if dense_outputs else attended[:0]
+    restore_plan = _eagle_restore_plan(window, query.device, tuple(plan.windows))
+    if fused_postprocess:
+        output = postprocess_eagle(EaglePackedOutput(attended, dense, restore_plan), softmax_gate, query.shape[1])
+    else:
+        output = restore_eagle_reference(attended, dense, restore_plan.source, None, query.shape[1])
+    return output.unsqueeze(0)
+
+
+def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_postprocess, softmax_gate, paged):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
-    eagle_attention = _mindie_ops().eagle_block_sparse_attention
+    ops = _mindie_ops()
+    key, value = key[:, : window.used], value[:, : window.used]
+    if paged:
+        reason = _paged_eagle_rejection(ops, query, key, value)
+        if reason is None:
+            paged_plan = _eagle_preprocess_plan(window, query.device, True)
+            if paged_plan is not None:
+                logger.info_once(
+                    "VDN Eagle uses one paged BSA call with shared KV for %d windows", len(paged_plan.windows)
+                )
+                return _paged_eagle_window(
+                    query,
+                    key,
+                    value,
+                    window,
+                    paged_plan,
+                    ops.eagle_block_sparse_attention_paged,
+                    scale,
+                    sparsity,
+                    fused_postprocess,
+                    softmax_gate,
+                )
+            reason = "window geometry has no eligible sparse jobs or exceeds the shared page budget"
+        logger.warning_once("VDN Eagle uses per-window BSA because %s", reason)
+
+    eagle_attention = ops.eagle_block_sparse_attention
     restore_plan = _eagle_restore_plan(window, query.device) if fused_postprocess else None
     out = torch.zeros_like(query) if restore_plan is None else None
     sparse_outputs, dense_outputs = [], []
-    key, value = key[:, : window.used], value[:, : window.used]
     plan = None
     if (
         fused_pool
@@ -188,9 +321,7 @@ def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_
         plan = _eagle_preprocess_plan(window, query.device)
     if plan is not None:
         q_packed, k_bank, v_bank = pack_eagle_qkv(query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index)
-        q_pool, k_pool = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records)
-        scores = eagle_grouped_score(q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements)
-        masks, _ = eagle_select_mask(scores, plan.protection, plan.groups, query.shape[2], sparsity)
+        masks = _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity)
         logger.info_once("VDN Eagle uses four-stage RF preprocessing with shared KV pages")
     elif fused_pool and sparsity:
         logger.info_once("VDN Eagle uses per-window preprocessing for unsupported input or window geometry")
@@ -198,6 +329,7 @@ def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_
     for index, (start, stop, indices) in enumerate(window_plan(window, query.device)):
         if plan is not None and indices is not None:
             job = plan.windows[index]
+            assert job.key_rows is not None
             q = q_packed[job.query_rows].unsqueeze(0)
             k = k_bank.index_select(0, job.key_rows).unsqueeze(0)
             v = v_bank.index_select(0, job.key_rows).unsqueeze(0)
@@ -248,6 +380,7 @@ def vdn_window_attention_npu(
     eagle_fused_pool: bool = False,
     eagle_fused_postprocess: bool = False,
     vdn_softmax_gate: torch.Tensor | None = None,
+    eagle_paged: bool = False,
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -262,14 +395,7 @@ def vdn_window_attention_npu(
         raise ValueError("VDNH3_ATTN on NPU requires BF16 Q/K/V on the same device")
 
     if provider == "flash_attn":
-
-        def attend(q, k, v):
-            logger.debug("VDN Flash BSND Q/KV lengths: %d/%d", q.shape[1], k.shape[1])
-            return FlashAttentionImpl._npu_fusion_attention(
-                q, k, v, atten_mask=None, sparse_mode=0, softmax_scale=softmax_scale
-            )
-
-        return windowed_attention(query, key, value, window, attend)
+        return windowed_attention(query, key, value, window, partial(_flash_window_attention, scale=softmax_scale))
     if provider == "laser":
         return _laser_window(query, key, value, window, softmax_scale, laser_input_scale)
     if provider == "eagle_bsa":
@@ -283,5 +409,6 @@ def vdn_window_attention_npu(
             eagle_fused_pool,
             eagle_fused_postprocess,
             vdn_softmax_gate,
+            eagle_paged,
         )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

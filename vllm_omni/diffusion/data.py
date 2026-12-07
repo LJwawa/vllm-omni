@@ -2578,11 +2578,12 @@ class AttentionSpec:
     vdn_npu_sparsity: float | None = None
     vdn_npu_eagle_fused_pool: bool = False
     vdn_npu_eagle_fused_postprocess: bool = False
+    vdn_npu_eagle_paged: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
             raise TypeError(f"Expected str for AttentionSpec.backend, got {type(self.backend)!r}")
-        for option in ("vdn_npu_eagle_fused_pool", "vdn_npu_eagle_fused_postprocess"):
+        for option in ("vdn_npu_eagle_fused_pool", "vdn_npu_eagle_fused_postprocess", "vdn_npu_eagle_paged"):
             enabled = getattr(self, option)
             if not isinstance(enabled, bool) or (
                 enabled and (self.backend.upper() != "VDNH3_ATTN" or self.vdn_npu_provider != "eagle_bsa")
@@ -2665,6 +2666,8 @@ class AttentionSpec:
             kw["vdn_npu_eagle_fused_pool"] = self.vdn_npu_eagle_fused_pool
         if self.vdn_npu_eagle_fused_postprocess:
             kw["vdn_npu_eagle_fused_postprocess"] = self.vdn_npu_eagle_fused_postprocess
+        if self.vdn_npu_eagle_paged:
+            kw["vdn_npu_eagle_paged"] = self.vdn_npu_eagle_paged
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -2870,6 +2873,7 @@ class AttentionConfig:
             "vdn_npu_sparsity",
             "vdn_npu_eagle_fused_pool",
             "vdn_npu_eagle_fused_postprocess",
+            "vdn_npu_eagle_paged",
             "name",
             "config",
         }
