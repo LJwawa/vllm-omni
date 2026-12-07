@@ -3,8 +3,12 @@
 """Ascend providers for the VDN window softmax branch."""
 
 import atexit
+import json
 import math
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache, partial
 
 import torch
@@ -36,6 +40,25 @@ logger = init_logger(__name__)
 _LASER_ALIGNMENT = 256
 _LASER_FULL_LENGTH = 2**31 - 1
 _LASER_MAX_RETRIES = 4
+_EAGLE_ENGAGEMENT: ContextVar[Counter[str] | None] = ContextVar("vdn_eagle_engagement", default=None)
+
+
+@contextmanager
+def log_eagle_engagement(steps: int) -> Iterator[None]:
+    """Log successful Eagle dispatches for one full denoise pass."""
+    counts = Counter(pack=0, pool=0, score=0, select=0, paged_bsa=0, per_window_bsa=0, restore=0, paged_fallback=0)
+    token = _EAGLE_ENGAGEMENT.set(counts)
+    try:
+        yield
+        logger.info("VDN Eagle engagement %s", json.dumps({"denoise_steps": steps, **counts}, sort_keys=True))
+    finally:
+        _EAGLE_ENGAGEMENT.reset(token)
+
+
+def _record_eagle_engagement(*operations: str) -> None:
+    counts = _EAGLE_ENGAGEMENT.get()
+    if counts is not None:
+        counts.update(operations)
 
 
 @lru_cache(maxsize=16)
@@ -214,6 +237,7 @@ def _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, mask_stats,
         logger.info(
             "VDN Eagle shared mask kept=%d/%d blocks, actual sparsity=%.3f", kept, candidates, 1 - kept / candidates
         )
+    _record_eagle_engagement("pool", "score", "select")
     return masks
 
 
@@ -225,6 +249,7 @@ def _pack_eagle_plan(query, key, value, plan, backend, q_view, *, kv_head_major=
     q_packed, k_bank, v_bank = pack_eagle_qkv(
         query, key, value, q_index, plan.k_index, kv_head_major, backend, plan.k_page_runs
     )
+    _record_eagle_engagement("pack")
     return (query[plan.q_span] if use_view else q_packed), k_bank, v_bank
 
 
@@ -285,6 +310,7 @@ def _paged_eagle_window(
         actual_seq_lengths=list(plan.query_lengths),
         actual_seq_lengths_kv=list(plan.key_lengths),
     )
+    _record_eagle_engagement("paged_bsa")
     dense_outputs = [
         _flash_window_attention(query[:, start:stop], key, value, scale).squeeze(0)
         for start, stop, indices in window_plan(window, torch.device("cpu"))
@@ -294,6 +320,7 @@ def _paged_eagle_window(
     restore_plan = _eagle_restore_plan(window, query.device, tuple(plan.windows))
     if fused_postprocess:
         output = postprocess_eagle(EaglePackedOutput(attended, dense, restore_plan), softmax_gate, query.shape[1])
+        _record_eagle_engagement("restore")
     else:
         output = restore_eagle_reference(attended, dense, restore_plan.source, None, query.shape[1])
     return output.unsqueeze(0)
@@ -346,6 +373,7 @@ def _eagle_window(
         if require_paged:
             raise RuntimeError(f"VDN Eagle paged preflight failed: {reason}")
         logger.warning_once("VDN Eagle uses per-window BSA because %s", reason)
+        _record_eagle_engagement("paged_fallback")
 
     eagle_attention = ops.eagle_block_sparse_attention
     restore_plan = _eagle_restore_plan(window, query.device) if fused_postprocess else None
@@ -394,6 +422,7 @@ def _eagle_window(
             actual_seq_lengths=[q.shape[1]],
             actual_seq_lengths_kv=[k.shape[1]],
         )
+        _record_eagle_engagement("per_window_bsa")
         if out is not None:
             out[:, start:stop] = result.unsqueeze(0)
         else:
@@ -406,7 +435,9 @@ def _eagle_window(
     attended = torch.cat(sparse_outputs) if len(sparse_outputs) > 1 else next(iter(sparse_outputs), empty)
     dense = torch.cat(dense_outputs) if len(dense_outputs) > 1 else next(iter(dense_outputs), empty)
     packed = EaglePackedOutput(attended, dense, restore_plan)
-    return postprocess_eagle(packed, softmax_gate, query.shape[1]).unsqueeze(0)
+    output = postprocess_eagle(packed, softmax_gate, query.shape[1])
+    _record_eagle_engagement("restore")
+    return output.unsqueeze(0)
 
 
 def vdn_window_attention_npu(

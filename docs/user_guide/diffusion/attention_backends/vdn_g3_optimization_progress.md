@@ -14,7 +14,7 @@ underlying provider and its hardware requirements.
 | B3. Paged consumer | Already implemented. One call consumes sparse windows and the shared NPSD bank. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
 | B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
 | B5. Restore and gate | Already implemented. The first eligible geometry is checked against the PyTorch implementation. | `vdn_npu_eagle_fused_postprocess: true` (default `false`). |
-| B8. Mask statistics | Implemented. Eagle selects the same mask and skips the count reduction on the normal path. Request-level engagement remains pending. | `vdn_npu_eagle_mask_stats: true` enables diagnostics (default `false`). |
+| B8. Mask statistics and engagement | Implemented. The default mask path skips the count reduction. Rank 0 can report calls for a full denoise pass. | `vdn_npu_eagle_mask_stats: true` enables mask diagnostics. `H3_OPT_ENGAGEMENT=1` enables host counts. Both are off by default. |
 
 ### B1. Pack backend selection
 
@@ -92,3 +92,19 @@ uses the per-window path. CPU tests exercise both behaviors.
 
 This covers the paged provider's dispatch checks. Service-wide startup
 preflight for external payloads, memory and other G3 subsystems is pending.
+
+## F3. Eagle engagement
+
+Set `H3_OPT_ENGAGEMENT=1` in the worker environment. Rank 0 logs one JSON
+summary at the end of each successful full MiniMax-H3 Ascend denoise pass.
+The summary counts shared pack, pool, grouped score, select, paged and
+per-window consumers, fused restore and paged fallback. These are host-side
+dispatch counts. Device timings come from the profiler.
+
+For a single 50-layer, eight-step pass with positive sparsity and strict
+paging, the expected totals are 400 each for pack, pool, score, select
+and paged BSA, with zero per-window consumer and paged fallback calls.
+Set fused postprocessing to measure 400 fused restores as well.
+`sparsity: 0.0` bypasses pool, score and select. CPU tests verify the
+counters on exact and sparse routes. Step-mode batching and non-Eagle G3
+operators do not have counters in this revision.

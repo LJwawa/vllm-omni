@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -475,19 +476,33 @@ def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch,
 
     flash = Mock(side_effect=exact_flash)
     monkeypatch.setattr(vdnh3_npu, "_flash_window_attention", flash)
-    actual = vdnh3_npu.vdn_window_attention_npu(
-        q,
-        k,
-        v,
-        window,
-        provider="eagle_bsa",
-        softmax_scale=0.07,
-        sparsity=sparsity,
-        eagle_paged=True,
-        eagle_fused_postprocess=fused_postprocess,
-        vdn_softmax_gate=gate,
-        eagle_pack_q_view=True,
-    )
+    log = Mock()
+    monkeypatch.setattr(vdnh3_npu.logger, "info", log)
+    with vdnh3_npu.log_eagle_engagement(1):
+        actual = vdnh3_npu.vdn_window_attention_npu(
+            q,
+            k,
+            v,
+            window,
+            provider="eagle_bsa",
+            softmax_scale=0.07,
+            sparsity=sparsity,
+            eagle_paged=True,
+            eagle_fused_postprocess=fused_postprocess,
+            vdn_softmax_gate=gate,
+            eagle_pack_q_view=True,
+        )
+    assert json.loads(log.call_args.args[1]) == {
+        "denoise_steps": 1,
+        "pack": 1,
+        "pool": int(bool(sparsity)),
+        "score": int(bool(sparsity)),
+        "select": int(bool(sparsity)),
+        "paged_bsa": 1,
+        "per_window_bsa": 0,
+        "restore": int(fused_postprocess),
+        "paged_fallback": 0,
+    }
     assert paged.call_count == 1 and flash.call_count == 2 and eager.call_count == 0
     kwargs = paged.call_args.kwargs
     assert kwargs["block_table"] is plan.block_table

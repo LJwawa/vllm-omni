@@ -11,7 +11,7 @@ import os
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import fields, replace
 from functools import partial
 from itertools import groupby
@@ -2869,8 +2869,14 @@ class MiniMaxH3Pipeline(
         cache_runtime = getattr(self, "_cache_dit_runtime", None)
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
+        steps = len(inputs["sigmas_video"]) - 1
+        eagle_engagement: AbstractContextManager[None] = nullcontext()
+        if self.device.type == "npu" and os.getenv("H3_OPT_ENGAGEMENT") == "1" and _dit_rank_world()[1] == 0:
+            from vllm_omni.diffusion.attention.backends.vdnh3_npu import log_eagle_engagement
+
+            eagle_engagement = log_eagle_engagement(steps)
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
-            with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
+            with self.progress_bar(total=steps) as progress, eagle_engagement:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
                     model=transformer,
