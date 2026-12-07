@@ -316,10 +316,10 @@ def pack_eagle_qkv(
     k_page_runs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack TND queries and KV in TND or head-contiguous NPSD."""
-    if backend not in ("torch", "triton", "triton_page"):
+    if backend not in ("torch", "torch_npsd", "triton", "triton_page"):
         raise ValueError(f"Unsupported Eagle pack backend {backend!r}")
     triton_supported = (
-        backend != "torch"
+        backend in ("triton", "triton_page")
         and eagle_preprocess_npu_supported(query, key, value)
         and query.size(0) == key.size(0) == value.size(0)
     )
@@ -345,11 +345,11 @@ def pack_eagle_qkv(
     if backend != "triton" or not triton_supported:
         invalid = k_index < 0
         safe = k_index.clamp_min(0)
-        packed_key = key.index_select(0, safe).masked_fill_(invalid[:, None, None], 0)
-        packed_value = value.index_select(0, safe).masked_fill_(invalid[:, None, None], 0)
-        if kv_head_major:
-            packed_key = packed_key.transpose(0, 1).contiguous()
-            packed_value = packed_value.transpose(0, 1).contiguous()
+        transpose_first = (
+            backend == "torch_npsd" and kv_head_major and k_index.numel() > max(key.size(0), value.size(0))
+        )
+        packed_key = _gather_eagle_kv(key, safe, invalid, kv_head_major, transpose_first)
+        packed_value = _gather_eagle_kv(value, safe, invalid, kv_head_major, transpose_first)
         return _gather_eagle_query(query, q_index), packed_key, packed_value
     q_out, k_out, v_out = _pack_shapes(query, key, value, q_index, k_index, kv_head_major)
     tile_rows = 8
@@ -382,6 +382,21 @@ def pack_eagle_qkv(
 
 def _gather_eagle_query(query: torch.Tensor, q_index: torch.Tensor) -> torch.Tensor:
     return query.index_select(0, q_index) if q_index.numel() else query.new_empty((0, *query.shape[1:]))
+
+
+def _gather_eagle_kv(
+    source: torch.Tensor,
+    indices: torch.Tensor,
+    invalid: torch.Tensor,
+    kv_head_major: bool,
+    transpose_first: bool,
+) -> torch.Tensor:
+    if transpose_first:
+        # Layout-convert the smaller source before expanding it into physical pages.
+        npsd = source.transpose(0, 1).contiguous()
+        return npsd.index_select(1, indices).masked_fill_(invalid[None, :, None], 0)
+    packed = source.index_select(0, indices).masked_fill_(invalid[:, None, None], 0)
+    return packed.transpose(0, 1).contiguous() if kv_head_major else packed
 
 
 @pack_eagle_qkv.register_fake

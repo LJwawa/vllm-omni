@@ -2605,10 +2605,11 @@ class AttentionSpec:
         if self.vdn_npu_eagle_pack_backend is not None and (
             self.backend.upper() != "VDNH3_ATTN"
             or self.vdn_npu_provider != "eagle_bsa"
-            or self.vdn_npu_eagle_pack_backend not in ("torch", "triton", "triton_page")
+            or self.vdn_npu_eagle_pack_backend not in ("torch", "torch_npsd", "triton", "triton_page")
         ):
             raise ValueError(
-                "vdn_npu_eagle_pack_backend must be 'torch', 'triton' or 'triton_page' for VDNH3_ATTN with eagle_bsa"
+                "vdn_npu_eagle_pack_backend must be torch, torch_npsd, triton or triton_page "
+                "for VDNH3_ATTN with eagle_bsa"
             )
         if self.vdn_npu_provider is not None or self.vdn_npu_sparsity is not None:
             if self.backend.upper() != "VDNH3_ATTN":

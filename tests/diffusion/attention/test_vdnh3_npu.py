@@ -280,6 +280,19 @@ def test_eagle_paged_pack_describes_physical_pages_without_reordering():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(("kv_head_major", "expand"), [(True, True), (True, False), (False, True)])
+def test_eagle_torch_npsd_pack_matches_reference(kv_head_major, expand):
+    (q, k, v), plan, _, _ = _shared_pool_inputs(torch.device("cpu"), paged=kv_head_major)
+    indices = plan.k_index if expand else plan.k_index[-128:]
+    args = (q, k, v, plan.q_index, indices, kv_head_major)
+    actual = pack_eagle_qkv(*args, "torch_npsd")
+    for packed, expected in zip(actual, pack_eagle_qkv(*args), strict=True):
+        assert packed.is_contiguous()
+        assert torch.equal(packed.view(torch.int16), expected.view(torch.int16))
+    torch.library.opcheck(pack_eagle_qkv, (*args, "torch_npsd"))
+
+
+@pytest.mark.cpu
 def test_eagle_grouped_score_and_mask_counts():
     groups = [0, 2, 1, 2, 0, 0, 2, 1, 1, 1, 2, 4]
     q, k = (torch.tensor(rows, dtype=torch.bfloat16).view(-1, 1, 1) for rows in ([1, 1, 2], [3, 1]))
@@ -302,7 +315,10 @@ def test_eagle_grouped_score_and_mask_counts():
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
-@pytest.mark.parametrize(("kv_head_major", "backend"), [(False, "triton"), (True, "triton"), (True, "triton_page")])
+@pytest.mark.parametrize(
+    ("kv_head_major", "backend"),
+    [(False, "triton"), (True, "triton"), (True, "triton_page"), (True, "torch_npsd")],
+)
 def test_eagle_pool_npu_matches_reference(kv_head_major, backend):
     from vllm.triton_utils import HAS_TRITON
 
@@ -352,6 +368,8 @@ def test_profile_eagle_preprocessing_on_ref2va_geometry():
     for backend, q_view in [
         ("torch", False),
         ("torch", True),
+        ("torch_npsd", False),
+        ("torch_npsd", True),
         ("triton", False),
         ("triton_page", False),
         ("triton_page", True),

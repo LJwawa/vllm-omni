@@ -9,7 +9,7 @@ underlying provider and its hardware requirements.
 
 | Item | Status | Feature switch and fallback |
 | --- | --- | --- |
-| B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default), `triton` (previous kernel), or `triton_page` (experimental). Unsupported packs use PyTorch. |
+| B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default), `triton` (previous kernel), or `torch_npsd` and `triton_page` (experimental). Unsupported packs use PyTorch. |
 | B2. Shared KV and block table | Already implemented. Ordered 128-token pages are deduplicated within a layer. | `vdn_npu_eagle_paged: true` or `vdn_npu_eagle_fused_pool: true` on eligible inputs. The ordinary per-window provider is the fallback. |
 | B3. Paged consumer | Implemented. Checks the registered NPU kernel directly to support Python wheels without a paged wrapper. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
 | B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
@@ -48,7 +48,7 @@ and four-stage preprocessing around 3 ms/layer.
 
 ### B1. Query view
 
-Set `vdn_npu_eagle_pack_q_view: true` with the `torch` or `triton_page` pack to reuse a
+Set `vdn_npu_eagle_pack_q_view: true` with `torch`, `torch_npsd` or `triton_page` to reuse a
 contiguous query span in grouped job order. Default is `false`. If grouping
 reorders rows or the input is strided, pack gathers the original rows.
 No changes to the KV layout, page table, masks or output order are needed.
@@ -73,6 +73,20 @@ CPU tests cover exact metadata, fallback output and custom-op shape
 registration. The hardware test checks the page kernel bit for bit against
 PyTorch for split pages, tail padding and strided input. Ascend compilation
 and latency are pending.
+
+### B1. Layout conversion before KV expansion
+
+Set `vdn_npu_eagle_pack_backend: torch_npsd` with
+`vdn_npu_eagle_paged: true` to convert source K/V to head-major storage
+before gathering the physical pages. The regular PyTorch path converts
+the expanded bank. In the reference layer the source has 52,282 rows and
+the bank has 173,952 rows. The smaller transpose reduces the logical
+transpose reads plus writes by about 872 MB per layer for seven BF16
+heads of dimension 128. Device traffic and latency need NPU measurement.
+
+For an output bank at most as large as the source, or for a TND consumer,
+the backend uses the regular PyTorch gather. CPU tests check bitwise
+parity, contiguous output, tail zeros and both fallback conditions.
 
 ### B8. Optional mask statistics
 
@@ -118,7 +132,7 @@ operators do not have counters in this revision.
 ## F5. Single-layer profiling gate
 
 The A2 test reconstructs the 768p Ref2VA window and uses the same seeded
-BF16 Q/K/V, page table, and sparsity of 0.8 across five pack configurations.
+BF16 Q/K/V, page table, and sparsity of 0.8 across the pack configurations.
 It checks the packed tensor storage bits and the final mask before timing.
 On the target Ascend worker, run the opt-in test from the repository root.
 

@@ -65,7 +65,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         options["vdn_npu_eagle_fused_pool"] = fused_pool
         options["vdn_npu_eagle_fused_postprocess"] = True
         options["vdn_npu_eagle_paged"] = True
-        options["vdn_npu_eagle_pack_backend"] = "triton_page"
+        options["vdn_npu_eagle_pack_backend"] = "torch_npsd"
         options["vdn_npu_eagle_pack_q_view"] = True
         options["vdn_npu_eagle_mask_stats"] = True
         options["vdn_npu_eagle_require_paged"] = True
@@ -94,7 +94,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         eagle_fused_pool=fused_pool,
         eagle_fused_postprocess=fused_pool,
         eagle_paged=fused_pool,
-        eagle_pack_backend="triton_page" if fused_pool else "torch",
+        eagle_pack_backend="torch_npsd" if fused_pool else "torch",
         eagle_pack_q_view=fused_pool,
         eagle_mask_stats=fused_pool,
         eagle_require_paged=fused_pool,

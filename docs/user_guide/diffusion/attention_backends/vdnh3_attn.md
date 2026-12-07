@@ -101,7 +101,7 @@ use PyTorch NPU primitives. Identical legal K/V pages are packed and pooled once
 and each window reads its rows and mask for the TND Eagle consumer. Larger
 plans and other head geometries use per-window preprocessing.
 
-With the PyTorch or `triton_page` pack, `vdn_npu_eagle_pack_q_view: true`
+With the PyTorch, `torch_npsd` or `triton_page` pack, `vdn_npu_eagle_pack_q_view: true`
 borrows a contiguous query span when the grouped order permits it.
 The default is `false`.
 
@@ -113,6 +113,9 @@ and true per-window lengths. Dense prefix and anchor windows use FlashAttention.
 The experimental `vdn_npu_eagle_pack_backend: triton_page` uses a page
 kernel for layouts with up to two contiguous source runs per KV page
 and falls back to PyTorch for other layouts.
+The experimental `vdn_npu_eagle_pack_backend: torch_npsd` transposes
+the input K/V before gathering when the NPSD bank is larger than the
+source.
 
 `vdn_npu_eagle_mask_stats: true` logs the fraction of kept sparse blocks
 and synchronizes with the device. The default `false` skips the reduction.
