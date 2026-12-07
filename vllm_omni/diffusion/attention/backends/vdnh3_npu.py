@@ -211,6 +211,15 @@ def _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, *, kv_head_
     return masks
 
 
+def _pack_eagle_plan(query, key, value, plan, backend, q_view, *, kv_head_major=False):
+    # The planned span is in grouped Q order. Keep the view outside the
+    # custom op, whose outputs must own storage independently of its inputs.
+    use_view = q_view and backend == "torch" and plan.q_span is not None and query.is_contiguous()
+    q_index = plan.q_index[:0] if use_view else plan.q_index
+    q_packed, k_bank, v_bank = pack_eagle_qkv(query, key, value, q_index, plan.k_index, kv_head_major, backend)
+    return (query[plan.q_span] if use_view else q_packed), k_bank, v_bank
+
+
 def _paged_eagle_rejection(ops, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> str | None:
     if not callable(getattr(ops, "eagle_block_sparse_attention_paged", None)):
         return "MindIE-SD does not expose eagle_block_sparse_attention_paged"
@@ -242,9 +251,10 @@ def _paged_eagle_window(
     fused_postprocess: bool,
     softmax_gate: torch.Tensor | None,
     pack_backend: str,
+    pack_q_view: bool,
 ) -> torch.Tensor:
-    q_packed, k_bank, v_bank = pack_eagle_qkv(
-        query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index, kv_head_major=True, backend=pack_backend
+    q_packed, k_bank, v_bank = _pack_eagle_plan(
+        query[0, : window.used], key[0], value[0], plan, pack_backend, pack_q_view, kv_head_major=True
     )
     heads = q_packed.shape[1]
     masks = (
@@ -281,7 +291,18 @@ def _paged_eagle_window(
 
 
 def _eagle_window(
-    query, key, value, window, scale, sparsity, fused_pool, fused_postprocess, softmax_gate, paged, pack_backend
+    query,
+    key,
+    value,
+    window,
+    scale,
+    sparsity,
+    fused_pool,
+    fused_postprocess,
+    softmax_gate,
+    paged,
+    pack_backend,
+    pack_q_view,
 ):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
@@ -307,6 +328,7 @@ def _eagle_window(
                     fused_postprocess,
                     softmax_gate,
                     pack_backend,
+                    pack_q_view,
                 )
             reason = "window geometry has no eligible sparse jobs or exceeds the shared page budget"
         logger.warning_once("VDN Eagle uses per-window BSA because %s", reason)
@@ -324,8 +346,8 @@ def _eagle_window(
     ):
         plan = _eagle_preprocess_plan(window, query.device)
     if plan is not None:
-        q_packed, k_bank, v_bank = pack_eagle_qkv(
-            query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index, backend=pack_backend
+        q_packed, k_bank, v_bank = _pack_eagle_plan(
+            query[0, : window.used], key[0], value[0], plan, pack_backend, pack_q_view
         )
         masks = _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity)
         logger.info_once("VDN Eagle uses four-stage RF preprocessing with shared KV pages")
@@ -388,6 +410,7 @@ def vdn_window_attention_npu(
     vdn_softmax_gate: torch.Tensor | None = None,
     eagle_paged: bool = False,
     eagle_pack_backend: str = "torch",
+    eagle_pack_q_view: bool = False,
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -418,5 +441,6 @@ def vdn_window_attention_npu(
             vdn_softmax_gate,
             eagle_paged,
             eagle_pack_backend,
+            eagle_pack_q_view,
         )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

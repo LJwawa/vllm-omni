@@ -247,6 +247,20 @@ def test_eagle_pool_reuses_pages_and_excludes_tail_padding(kv_head_major):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_eagle_pack_borrows_contiguous_query_span(contiguous):
+    (q, k, v), plan, _, _ = _shared_pool_inputs(torch.device("cpu"))
+    if contiguous:
+        q = q.contiguous()
+    assert plan.q_span == slice(5, 201)
+    packed = vdnh3_npu._pack_eagle_plan(q, k, v, plan, "torch", True, kv_head_major=True)
+    reference = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major=True)
+    for actual, expected in zip(packed, reference, strict=True):
+        assert torch.equal(actual, expected)
+    assert (packed[0].untyped_storage().data_ptr() == q.untyped_storage().data_ptr()) is contiguous
+
+
+@pytest.mark.cpu
 def test_eagle_grouped_score_and_mask_counts():
     groups = [0, 2, 1, 2, 0, 0, 2, 1, 1, 1, 2, 4]
     q, k = (torch.tensor(rows, dtype=torch.bfloat16).view(-1, 1, 1) for rows in ([1, 1, 2], [3, 1]))
@@ -414,9 +428,11 @@ def _paged_window_inputs(device):
 @pytest.mark.parametrize("fused_postprocess", [False, True])
 def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch, sparsity, fused_postprocess):
     window, (q, k, v) = _paged_window_inputs(torch.device("cpu"))
+    q = q.contiguous()
     plan = vdnh3_npu._eagle_preprocess_plan(window, q.device, True)
     assert plan is not None
     assert tuple(plan.windows) != tuple(sorted(plan.windows))
+    assert plan.q_span is None
     assert all(job.key_rows is None for job in plan.windows.values())
     gate = torch.full((q.size(1), 7), 0.25, dtype=q.dtype) if fused_postprocess else None
     ops = SimpleNamespace(eagle_block_sparse_attention=_eagle)
@@ -448,6 +464,7 @@ def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch,
         eagle_paged=True,
         eagle_fused_postprocess=fused_postprocess,
         vdn_softmax_gate=gate,
+        eagle_pack_q_view=True,
     )
     assert paged.call_count == 1 and flash.call_count == 2 and eager.call_count == 0
     kwargs = paged.call_args.kwargs

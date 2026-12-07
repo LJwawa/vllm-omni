@@ -42,3 +42,16 @@ and the reference pack. An Ascend test compares both pack backends for exact
 Q/K/V equality in both layouts. Ascend compile, device parity and warmed
 768p profiling are pending. The working targets are pack below 2 ms/layer
 and four-stage preprocessing around 3 ms/layer.
+
+### B1. Query view
+
+Set `vdn_npu_eagle_pack_q_view: true` with the `torch` pack to reuse a
+contiguous query span in grouped job order. Default is `false`. If grouping
+reorders rows or the input is strided, pack gathers the original rows.
+No changes to the KV layout, page table, masks or output order are needed.
+
+The reconstructed Ref2VA window has one contiguous span of 35,280 query
+rows. With a contiguous BF16 input this avoids approximately 126 MB of
+logical reads and writes per layer. CPU tests verify shared storage on
+the supported path, exact output and the strided/reordered fallbacks.
+NPU view compatibility and timing are pending.

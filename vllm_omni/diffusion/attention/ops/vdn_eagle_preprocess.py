@@ -40,6 +40,7 @@ class EaglePreprocessPlan:
     query_lengths: tuple[int, ...]
     key_lengths: tuple[int, ...]
     windows: dict[int, EagleJob]
+    q_span: slice | None
 
 
 def plan_eagle_preprocess(
@@ -109,6 +110,10 @@ def plan_eagle_preprocess(
         if not paged:
             key_rows = (block_table[job, :kb, None] * BLOCK_SIZE + page_offsets).flatten()[:kv_len].to(device)
         planned_windows[index] = EagleJob(job, q_slice, key_rows, qb, kb)
+    q_start = q_index[0]
+    q_span = (
+        slice(q_start, q_start + len(q_index)) if all(row == q_start + i for i, row in enumerate(q_index)) else None
+    )
     return EaglePreprocessPlan(
         torch.tensor(q_index, dtype=torch.int32, device=device),
         torch.tensor(k_index, dtype=torch.int32, device=device),
@@ -121,6 +126,7 @@ def plan_eagle_preprocess(
         tuple(q_slice.stop - q_slice.start for _, _, q_slice, _, _, _ in window_data),
         tuple(kv_len for _, _, _, kv_len, _, _ in window_data),
         planned_windows,
+        q_span,
     )
 
 
@@ -265,7 +271,8 @@ def pack_eagle_qkv(
         if kv_head_major:
             packed_key = packed_key.transpose(0, 1).contiguous()
             packed_value = packed_value.transpose(0, 1).contiguous()
-        return query.index_select(0, q_index), packed_key, packed_value
+        packed_query = query.index_select(0, q_index) if q_index.numel() else query.new_empty((0, *query.shape[1:]))
+        return packed_query, packed_key, packed_value
     q_out, k_out, v_out = _pack_shapes(query, key, value, q_index, k_index, kv_head_major)
     tile_rows = 8
     q_tiles, k_tiles = triton.cdiv(q_index.numel(), tile_rows), triton.cdiv(k_index.numel(), tile_rows)
