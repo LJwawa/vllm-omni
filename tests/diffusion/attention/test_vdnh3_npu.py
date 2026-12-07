@@ -513,6 +513,12 @@ def test_paged_eagle_falls_back_before_pack(monkeypatch, reason):
     monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: ops)
     pack = Mock(side_effect=AssertionError("unexpected paged pack"))
     monkeypatch.setattr(vdnh3_npu, "pack_eagle_qkv", pack)
+    with pytest.raises(RuntimeError, match="paged preflight failed"):
+        vdnh3_npu.vdn_window_attention_npu(
+            q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, eagle_paged=True, eagle_require_paged=True
+        )
+    eager.assert_not_called()
+    pack.assert_not_called()
     out = vdnh3_npu.vdn_window_attention_npu(
         q, k, v, window, provider="eagle_bsa", softmax_scale=0.07, eagle_paged=True
     )

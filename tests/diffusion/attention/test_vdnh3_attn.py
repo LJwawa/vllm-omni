@@ -68,6 +68,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         options["vdn_npu_eagle_pack_backend"] = "triton_page"
         options["vdn_npu_eagle_pack_q_view"] = True
         options["vdn_npu_eagle_mask_stats"] = True
+        options["vdn_npu_eagle_require_paged"] = True
     config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
     spec, _ = config.resolve_with_source("minimax_h3.dit")
     assert spec.backend_kwargs() == options
@@ -96,6 +97,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         eagle_pack_backend="triton_page" if fused_pool else "torch",
         eagle_pack_q_view=fused_pool,
         eagle_mask_stats=fused_pool,
+        eagle_require_paged=fused_pool,
     )
     dense_metadata = AttentionMetadata(extra={"valid_kv_length": 5})
     monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata: metadata)
@@ -133,6 +135,7 @@ def test_vdn_invalid_provider_config(backend, provider, sparsity):
         "vdn_npu_eagle_paged",
         "vdn_npu_eagle_pack_q_view",
         "vdn_npu_eagle_mask_stats",
+        "vdn_npu_eagle_require_paged",
     ],
 )
 def test_vdn_invalid_eagle_fused_config(backend, provider, fused_pool, option):
@@ -147,6 +150,11 @@ def test_vdn_invalid_eagle_fused_config(backend, provider, fused_pool, option):
 def test_vdn_invalid_eagle_pack_backend(backend, provider, pack_backend):
     with pytest.raises(ValueError, match="vdn_npu_eagle_pack_backend"):
         AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_eagle_pack_backend=pack_backend)
+
+
+def test_vdn_strict_paging_requires_paged_consumer():
+    with pytest.raises(ValueError, match="vdn_npu_eagle_require_paged requires"):
+        AttentionSpec(backend="VDNH3_ATTN", vdn_npu_provider="eagle_bsa", vdn_npu_eagle_require_paged=True)
 
 
 @pytest.mark.parametrize("frames", [6, 21])

@@ -313,6 +313,7 @@ def _eagle_window(
     pack_backend,
     pack_q_view,
     mask_stats,
+    require_paged,
 ):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
@@ -342,6 +343,8 @@ def _eagle_window(
                     mask_stats,
                 )
             reason = "window geometry has no eligible sparse jobs or exceeds the shared page budget"
+        if require_paged:
+            raise RuntimeError(f"VDN Eagle paged preflight failed: {reason}")
         logger.warning_once("VDN Eagle uses per-window BSA because %s", reason)
 
     eagle_attention = ops.eagle_block_sparse_attention
@@ -423,6 +426,7 @@ def vdn_window_attention_npu(
     eagle_pack_backend: str = "torch",
     eagle_pack_q_view: bool = False,
     eagle_mask_stats: bool = False,
+    eagle_require_paged: bool = False,
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -441,6 +445,8 @@ def vdn_window_attention_npu(
     if provider == "laser":
         return _laser_window(query, key, value, window, softmax_scale, laser_input_scale)
     if provider == "eagle_bsa":
+        if eagle_require_paged and not eagle_paged:
+            raise ValueError("eagle_require_paged requires eagle_paged=true")
         return _eagle_window(
             query,
             key,
@@ -455,5 +461,6 @@ def vdn_window_attention_npu(
             eagle_pack_backend,
             eagle_pack_q_view,
             eagle_mask_stats,
+            eagle_require_paged,
         )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

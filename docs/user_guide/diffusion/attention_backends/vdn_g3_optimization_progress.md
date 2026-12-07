@@ -80,3 +80,15 @@ With `vdn_npu_eagle_mask_stats: true`, the sparse path computes and logs
 the kept fraction over valid blocks. This synchronizes with the device.
 Keep the default `false` for timing runs. CPU tests verify identical masks
 and the presence or absence of counts. NPU timing is pending.
+
+## F2. Paged consumer preflight
+
+Set `vdn_npu_eagle_require_paged: true` together with
+`vdn_npu_eagle_paged: true` for a run that must reach the paged consumer.
+The first window dispatch checks the wrapper, operator registration,
+hardware, eager mode and page geometry before pack. Strict mode reports a
+failed prerequisite as an error. The default `false` logs the reason and
+uses the per-window path. CPU tests exercise both behaviors.
+
+This covers the paged provider's dispatch checks. Service-wide startup
+preflight for external payloads, memory and other G3 subsystems is pending.
