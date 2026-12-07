@@ -213,6 +213,7 @@ def _shared_pool_inputs(device, *, paged=False):
     assert plan.k_records.tolist() == [[0, 128], [128, 2]]
     assert plan.block_table[0].tolist() == [0, 1]
     assert plan.block_table[1, 0].item() == 0
+    assert plan.score_key_pages.tolist() == [0, 1, 0]
 
     rng = torch.Generator().manual_seed(11)
     packed = torch.randint(-8, 9, (201, 21, 128), generator=rng).bfloat16()
@@ -300,6 +301,9 @@ def test_eagle_grouped_score_and_mask_counts():
     protection = torch.tensor([[[False, True]], [[False, False]], [[False, True]]])
     scores = eagle_grouped_score(q, k, table, groups, 2.0, 5)
     assert scores.tolist() == [6.0, 2.0, 2.0, 2.0, 4.0]
+    score_key_pages = torch.tensor([0, 1, 1, 1, 1], dtype=torch.int32)
+    gathered_once = eagle_grouped_score(q, k, table, groups, 2.0, 5, score_key_pages)
+    assert torch.equal(gathered_once.view(torch.int16), scores.view(torch.int16))
     mask, counts = eagle_select_mask(scores, protection, groups, 1, 0.5)
     # Protection admits the lower-scored key, ties are kept, and even a
     # protected cell outside a job's real key length stays zero.
@@ -310,6 +314,7 @@ def test_eagle_grouped_score_and_mask_counts():
     assert omitted is None
     assert torch.equal(mask_only, mask)
     torch.library.opcheck(eagle_grouped_score, (q, k, table, groups, 2.0, 5))
+    torch.library.opcheck(eagle_grouped_score, (q, k, table, groups, 2.0, 5, score_key_pages))
     torch.library.opcheck(eagle_select_mask, (scores, protection, groups, 1, 0.5))
     torch.library.opcheck(eagle_select_mask, (scores, protection, groups, 1, 0.5, False))
 
@@ -360,27 +365,30 @@ def test_profile_eagle_preprocessing_on_ref2va_geometry():
     def pack(backend, q_view):
         return vdnh3_npu._pack_eagle_plan(q, k, v, plan, backend, q_view, kv_head_major=True)
 
-    def mask(q_packed, k_bank, _v_bank):
-        return vdnh3_npu._eagle_preprocess_masks(q_packed, k_bank, plan, 128**-0.5, 0.8, False, kv_head_major=True)
+    def mask(q_packed, k_bank, _v_bank, *, gather_once=False):
+        return vdnh3_npu._eagle_preprocess_masks(
+            q_packed, k_bank, plan, 128**-0.5, 0.8, False, kv_head_major=True, gather_once=gather_once
+        )
 
     reference = pack("torch", False)
     reference_mask = mask(*reference)
-    for backend, q_view in [
-        ("torch", False),
-        ("torch", True),
-        ("torch_npsd", False),
-        ("torch_npsd", True),
-        ("triton", False),
-        ("triton_page", False),
-        ("triton_page", True),
+    for backend, q_view, gather_once in [
+        ("torch", False, False),
+        ("torch", False, True),
+        ("torch", True, False),
+        ("torch_npsd", False, False),
+        ("torch_npsd", True, False),
+        ("triton", False, False),
+        ("triton_page", False, False),
+        ("triton_page", True, False),
     ]:
         result = pack(backend, q_view)
         for actual, expected in zip(result, reference, strict=True):
             assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
-        assert torch.equal(mask(*result), reference_mask)
+        assert torch.equal(mask(*result, gather_once=gather_once), reference_mask)
         del result
         for _ in range(3):
-            mask(*pack(backend, q_view))
+            mask(*pack(backend, q_view), gather_once=gather_once)
         torch.npu.synchronize()
 
         events = []
@@ -389,7 +397,7 @@ def test_profile_eagle_preprocessing_on_ref2va_geometry():
             start.record()
             result = pack(backend, q_view)
             packed_at.record()
-            mask(*result)
+            mask(*result, gather_once=gather_once)
             finished.record()
             events.append((start, packed_at, finished))
             del result
@@ -397,13 +405,14 @@ def test_profile_eagle_preprocessing_on_ref2va_geometry():
         pack_times = sorted(start.elapsed_time(packed_at) for start, packed_at, _ in events)
         total_times = sorted(start.elapsed_time(finished) for start, _, finished in events)
         print(
-            f"{backend=} {q_view=} pack p50={median(pack_times):.3f} ms p95={pack_times[-1]:.3f} ms "
+            f"{backend=} {q_view=} {gather_once=} pack p50={median(pack_times):.3f} ms p95={pack_times[-1]:.3f} ms "
             f"preprocess p50={median(total_times):.3f} ms p95={total_times[-1]:.3f} ms"
         )
 
 
 @pytest.mark.cpu
-def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch):
+@pytest.mark.parametrize("gather_once", [False, True])
+def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch, gather_once):
     window = VDNLayout(778, 7, 131, 5, 1, 129, 0, 1, "both")
     rng = torch.Generator().manual_seed(7)
     q, k, v = torch.randint(-8, 9, (1, 780, 21, 128), generator=rng).bfloat16().split(7, dim=2)
@@ -423,13 +432,17 @@ def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch):
             calls.append(stage)
             if stage == "eagle_select_mask":
                 assert kwargs["return_counts"] is False
+            if stage == "eagle_grouped_score":
+                assert (args[-1] is not None) is gather_once
             return op(*args, **kwargs)
 
         monkeypatch.setattr(vdnh3_npu, stage, record)
     kwargs = dict(provider="eagle_bsa", softmax_scale=0.07, sparsity=0.8)
     reference = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, **kwargs)
     num_windows = len(window_plan(window, torch.device("cpu")))
-    actual = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, eagle_fused_pool=True, **kwargs)
+    actual = vdnh3_npu.vdn_window_attention_npu(
+        q, k, v, window, eagle_fused_pool=True, eagle_score_gather_once=gather_once, **kwargs
+    )
     assert calls == list(stages)
     for actual_mask, ref_mask in zip(masks[num_windows:], masks[:num_windows], strict=True):
         assert torch.equal(actual_mask, ref_mask)

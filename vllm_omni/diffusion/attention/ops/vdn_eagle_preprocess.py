@@ -42,6 +42,7 @@ class EaglePreprocessPlan:
     windows: dict[int, EagleJob]
     q_span: slice | None
     k_page_runs: torch.Tensor | None
+    score_key_pages: torch.Tensor
 
 
 def _describe_eagle_page_runs(pages: Sequence[tuple[int, ...]]) -> list[tuple[int, int, int, int]] | None:
@@ -95,6 +96,7 @@ def plan_eagle_preprocess(
 
     pages: dict[tuple[int, ...], int] = {}
     q_records, q_index, groups, window_data = [], [], [], []
+    score_key_pages = []
     block_table = torch.zeros((jobs, kmax), dtype=torch.int32)
     protection = torch.zeros((jobs, qmax, kmax), dtype=torch.bool)
     job_start = score_elements = 0
@@ -113,6 +115,7 @@ def plan_eagle_preprocess(
             if len(q_records) + len(pages) > _MAX_BLOCKS:
                 return None
             block_table[job_start, :kb] = torch.tensor(page_ids, dtype=torch.int32)
+            score_key_pages.extend(page_ids)
             protection[job_start, :qb, :kb] = protected_blocks(keys, start, stop)
             window_data.append((index, job_start, slice(query_start, len(q_index)), keys.numel(), qb, kb))
             job_start += 1
@@ -145,6 +148,7 @@ def plan_eagle_preprocess(
         planned_windows,
         q_span,
         torch.tensor(page_runs, dtype=torch.int32, device=device) if page_runs is not None else None,
+        torch.tensor(score_key_pages, dtype=torch.int32, device=device),
     )
 
 
@@ -494,14 +498,23 @@ def eagle_grouped_score(
     groups: list[int],
     scale: float,
     score_elements: int,
+    score_key_pages: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply batched QK and scale for each same-geometry group."""
     heads, dim = q_pool.shape[1:]
+    gathered = k_pool.index_select(0, score_key_pages) if score_key_pages is not None else None
+    key_start = 0
     scores = []
     for job, count, qb, kb, q_start, _ in _score_groups(groups):
         q = q_pool[q_start : q_start + count * qb].view(count, qb, heads, dim).transpose(1, 2)
-        indices = block_table[job : job + count, :kb].reshape(-1)
-        k = k_pool.index_select(0, indices).view(count, kb, heads, dim).permute(0, 2, 3, 1)
+        if gathered is None:
+            indices = block_table[job : job + count, :kb].reshape(-1)
+            k = k_pool.index_select(0, indices)
+        else:
+            key_end = key_start + count * kb
+            k = gathered[key_start:key_end]
+            key_start = key_end
+        k = k.view(count, kb, heads, dim).permute(0, 2, 3, 1)
         scores.append((torch.matmul(q, k) * scale).flatten())
     return torch.cat(scores)
 
@@ -514,6 +527,7 @@ def _score_shape(
     groups: list[int],
     scale: float,
     score_elements: int,
+    score_key_pages: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return q_pool.new_empty((score_elements * q_pool.size(1),))
 

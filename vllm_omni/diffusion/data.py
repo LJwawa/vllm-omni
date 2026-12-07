@@ -2583,6 +2583,7 @@ class AttentionSpec:
     vdn_npu_eagle_pack_q_view: bool = False
     vdn_npu_eagle_mask_stats: bool = False
     vdn_npu_eagle_require_paged: bool = False
+    vdn_npu_eagle_score_gather_once: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
@@ -2594,6 +2595,7 @@ class AttentionSpec:
             "vdn_npu_eagle_pack_q_view",
             "vdn_npu_eagle_mask_stats",
             "vdn_npu_eagle_require_paged",
+            "vdn_npu_eagle_score_gather_once",
         ):
             enabled = getattr(self, option)
             if not isinstance(enabled, bool) or (
@@ -2698,6 +2700,8 @@ class AttentionSpec:
             kw["vdn_npu_eagle_mask_stats"] = self.vdn_npu_eagle_mask_stats
         if self.vdn_npu_eagle_require_paged:
             kw["vdn_npu_eagle_require_paged"] = self.vdn_npu_eagle_require_paged
+        if self.vdn_npu_eagle_score_gather_once:
+            kw["vdn_npu_eagle_score_gather_once"] = self.vdn_npu_eagle_score_gather_once
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -2908,6 +2912,7 @@ class AttentionConfig:
             "vdn_npu_eagle_pack_q_view",
             "vdn_npu_eagle_mask_stats",
             "vdn_npu_eagle_require_paged",
+            "vdn_npu_eagle_score_gather_once",
             "name",
             "config",
         }

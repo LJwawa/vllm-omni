@@ -222,6 +222,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
         eagle_pack_q_view = options.pop("vdn_npu_eagle_pack_q_view", False)
         eagle_mask_stats = options.pop("vdn_npu_eagle_mask_stats", False)
         eagle_require_paged = options.pop("vdn_npu_eagle_require_paged", False)
+        eagle_score_gather_once = options.pop("vdn_npu_eagle_score_gather_once", False)
         if (
             provider is not None
             or sparsity is not None
@@ -232,6 +233,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             or eagle_pack_q_view
             or eagle_mask_stats
             or eagle_require_paged
+            or eagle_score_gather_once
         ) and not current_omni_platform.is_npu():
             raise ValueError("VDN NPU provider options require an Ascend NPU")
         if not isinstance(eagle_fused_pool, bool) or (eagle_fused_pool and provider != "eagle_bsa"):
@@ -252,6 +254,8 @@ class VDNAttentionImpl(FlashAttentionImpl):
             raise ValueError("vdn_npu_eagle_mask_stats is a boolean option for the eagle_bsa provider")
         if not isinstance(eagle_require_paged, bool) or (eagle_require_paged and not eagle_paged):
             raise ValueError("vdn_npu_eagle_require_paged is a boolean option that requires vdn_npu_eagle_paged=true")
+        if not isinstance(eagle_score_gather_once, bool) or (eagle_score_gather_once and provider != "eagle_bsa"):
+            raise ValueError("vdn_npu_eagle_score_gather_once is a boolean option for the eagle_bsa provider")
         super().__init__(*args, backend_kwargs=options or None, **kwargs)
         self._vdn_npu_provider = provider or "laser"
         self._vdn_npu_sparsity = float(sparsity or 0.0)
@@ -262,6 +266,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
         self._vdn_npu_eagle_pack_q_view = eagle_pack_q_view
         self._vdn_npu_eagle_mask_stats = eagle_mask_stats
         self._vdn_npu_eagle_require_paged = eagle_require_paged
+        self._vdn_npu_eagle_score_gather_once = eagle_score_gather_once
 
     def forward_npu(
         self,
@@ -310,6 +315,7 @@ class VDNAttentionImpl(FlashAttentionImpl):
             eagle_pack_q_view=self._vdn_npu_eagle_pack_q_view,
             eagle_mask_stats=self._vdn_npu_eagle_mask_stats,
             eagle_require_paged=self._vdn_npu_eagle_require_paged,
+            eagle_score_gather_once=self._vdn_npu_eagle_score_gather_once,
         )
 
     def _dense(self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:

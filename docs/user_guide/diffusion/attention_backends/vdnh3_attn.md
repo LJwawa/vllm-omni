@@ -119,6 +119,9 @@ source.
 
 `vdn_npu_eagle_mask_stats: true` logs the fraction of kept sparse blocks
 and synchronizes with the device. The default `false` skips the reduction.
+Set `vdn_npu_eagle_score_gather_once: true` to gather pooled keys once
+for all score groups, retaining the gathered bank for the scoring stage.
+The default gathers each group separately.
 
 The paged route requires Ascend 910B4, Triton Ascend and the MindIE-SD
 plugin plus matching Eagle OPP from

@@ -226,9 +226,14 @@ def _flash_window_attention(query, key, value, scale):
     )
 
 
-def _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, mask_stats, *, kv_head_major=False):
+def _eagle_preprocess_masks(
+    q_packed, k_bank, plan, scale, sparsity, mask_stats, *, kv_head_major=False, gather_once=False
+):
     q_pool, k_pool = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major)
-    scores = eagle_grouped_score(q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements)
+    score_key_pages = plan.score_key_pages if gather_once else None
+    scores = eagle_grouped_score(
+        q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements, score_key_pages
+    )
     heads = q_packed.shape[1]
     masks, counts = eagle_select_mask(scores, plan.protection, plan.groups, heads, sparsity, return_counts=mask_stats)
     if counts is not None:
@@ -299,13 +304,16 @@ def _paged_eagle_window(
     pack_backend: str,
     pack_q_view: bool,
     mask_stats: bool,
+    score_gather_once: bool,
 ) -> torch.Tensor:
     q_packed, k_bank, v_bank = _pack_eagle_plan(
         query[0, : window.used], key[0], value[0], plan, pack_backend, pack_q_view, kv_head_major=True
     )
     heads = q_packed.shape[1]
     masks = (
-        _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, mask_stats, kv_head_major=True)
+        _eagle_preprocess_masks(
+            q_packed, k_bank, plan, scale, sparsity, mask_stats, kv_head_major=True, gather_once=score_gather_once
+        )
         if sparsity
         else _eagle_paged_full_mask(window, query.device, heads)
     )
@@ -354,6 +362,7 @@ def _eagle_window(
     pack_q_view,
     mask_stats,
     require_paged,
+    score_gather_once,
 ):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
@@ -380,6 +389,7 @@ def _eagle_window(
                     pack_backend,
                     pack_q_view,
                     mask_stats,
+                    score_gather_once,
                 )
             reason = "window geometry has no eligible sparse jobs or exceeds the shared page budget"
         if require_paged:
@@ -403,7 +413,9 @@ def _eagle_window(
         q_packed, k_bank, v_bank = _pack_eagle_plan(
             query[0, : window.used], key[0], value[0], plan, pack_backend, pack_q_view
         )
-        masks = _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, mask_stats)
+        masks = _eagle_preprocess_masks(
+            q_packed, k_bank, plan, scale, sparsity, mask_stats, gather_once=score_gather_once
+        )
         logger.info_once("VDN Eagle uses four-stage RF preprocessing with shared KV pages")
     elif fused_pool and sparsity:
         logger.info_once("VDN Eagle uses per-window preprocessing for unsupported input or window geometry")
@@ -470,6 +482,7 @@ def vdn_window_attention_npu(
     eagle_pack_q_view: bool = False,
     eagle_mask_stats: bool = False,
     eagle_require_paged: bool = False,
+    eagle_score_gather_once: bool = False,
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -505,5 +518,6 @@ def vdn_window_attention_npu(
             eagle_pack_q_view,
             eagle_mask_stats,
             eagle_require_paged,
+            eagle_score_gather_once,
         )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

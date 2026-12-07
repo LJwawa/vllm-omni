@@ -12,7 +12,7 @@ underlying provider and its hardware requirements.
 | B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default), `triton` (previous kernel), or `torch_npsd` and `triton_page` (experimental). Unsupported packs use PyTorch. |
 | B2. Shared KV and block table | Already implemented. Ordered 128-token pages are deduplicated within a layer. | `vdn_npu_eagle_paged: true` or `vdn_npu_eagle_fused_pool: true` on eligible inputs. The ordinary per-window provider is the fallback. |
 | B3. Paged consumer | Implemented. Checks the registered NPU kernel directly to support Python wheels without a paged wrapper. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
-| B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
+| B4. Native RF pool, grouped score, and mask selection | Native kernels remain pending. Triton pools the rows. Grouped score can gather the pooled keys once for all jobs. | `vdn_npu_eagle_score_gather_once: true` (default `false`). |
 | B5. Restore and gate | Already implemented. The first eligible geometry is checked against the PyTorch implementation. | `vdn_npu_eagle_fused_postprocess: true` (default `false`). |
 | B6. Gate and communication padding | The existing restore kernel zeros sequence padding. A direct write into the reverse-Ulysses communication layout is pending C1. | The existing `vdn_npu_eagle_fused_postprocess` switch covers restore, gate and sequence padding. |
 | B7. Joint attention and linear epilogue | Pending. The branches still restore and finish independently. | No joint switch. |
@@ -87,6 +87,22 @@ heads of dimension 128. Device traffic and latency need NPU measurement.
 For an output bank at most as large as the source, or for a TND consumer,
 the backend uses the regular PyTorch gather. CPU tests check bitwise
 parity, contiguous output, tail zeros and both fallback conditions.
+
+### B4. Gather pooled keys once for grouped score
+
+Set `vdn_npu_eagle_score_gather_once: true` to gather pooled keys for
+all jobs with one index selection. The cached CPU plan stores the active
+page IDs in grouped job order, including reuse, without the block table's
+padding. Each score group views its own slice and uses the same matmul
+and scaling as the baseline. The reconstructed 768p plan has five groups,
+so this replaces five K-pool gather calls with one. It keeps all logical
+K-pool rows live for the scoring stage. The default retains per-group
+gathers to bound scratch memory.
+
+CPU tests cover the packed page order, duplicates, padded columns, BF16
+scores and end-to-end mask equality. The NPU A/B test measures this option
+independently of pack. Reaching the reference's one-device-kernel score
+stage still requires the native implementation.
 
 ### B8. Optional mask statistics
 
