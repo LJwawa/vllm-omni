@@ -14,6 +14,8 @@ underlying provider and its hardware requirements.
 | B3. Paged consumer | Already implemented. One call consumes sparse windows and the shared NPSD bank. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
 | B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
 | B5. Restore and gate | Already implemented. The first eligible geometry is checked against the PyTorch implementation. | `vdn_npu_eagle_fused_postprocess: true` (default `false`). |
+| B6. Gate and communication padding | The existing restore kernel zeros sequence padding. A direct write into the reverse-Ulysses communication layout is pending C1. | The existing `vdn_npu_eagle_fused_postprocess` switch covers restore, gate and sequence padding. |
+| B7. Joint attention and linear epilogue | Pending. The branches still restore and finish independently. | No joint switch. |
 | B8. Mask statistics and engagement | Implemented. The default mask path skips the count reduction. Rank 0 can report calls for a full denoise pass. | `vdn_npu_eagle_mask_stats: true` enables mask diagnostics. `H3_OPT_ENGAGEMENT=1` enables host counts. Both are off by default. |
 
 ### B1. Pack backend selection
@@ -129,3 +131,67 @@ consumer count against the engagement log and use the device timeline to
 attribute pool, score and select. The synthetic test excludes the consumer,
 dense windows, output restoration and first-use planning or compilation.
 Hardware results for the new pack are pending.
+
+## Remaining migration
+
+The following items track the reproduction report against this branch.
+Existing switches in this section refer to verified repository settings.
+Any new G3-specific switch belongs with its implementation.
+
+### Linear branch
+
+| Item | Current state and next dependency | Feature switch |
+| --- | --- | --- |
+| A1. Megakernel | The Ascend route uses the FLA frontend. The integrated G3 megakernel needs a compatible kernel and a layer-level parity run. | No G3 megakernel switch. |
+| A2. Scan | FLA scan and scan segments appear in the existing VDN route. The stage-specific fusion and 768p comparison remain pending. | No separate G3 scan switch. |
+| A3. Bridge | The existing recurrence produces the outside-window state. The G3 bridge contract and fusion remain pending. | No separate G3 bridge switch. |
+| A4. Newton fusion | The report targets fewer standalone update and diagonal launches. The fused recurrence needs comparison with the existing FLA update. | No G3 Newton switch. |
+| A5. Frame mean finish | The model computes frame means. A static frame map and fused finish need their own parity and device profile. | No G3 frame-mean switch. |
+| A6. Q/K feature fusion | The linear branch builds its Q/K features in the frontend. A fused producer needs the same layout and precision. | No G3 Q/K feature switch. |
+| A7. V consumer fusion | The frontend prepares values before passing them to the linear stage. A fused consumer remains pending. | No G3 V consumer switch. |
+| A8. Readout, unpermute and gate | The model already computes readout normalization and gating. Fusion with restored row order remains pending. | No G3 readout switch. |
+| A9. Spatial format and pack | A fused spatial transform for both Ref2VA grids remains pending. | No G3 spatial-pack switch. |
+
+### Parallelism and fusions
+
+| Item | Current state and next dependency | Feature switch |
+| --- | --- | --- |
+| C1. VDN Ulysses/Ring | Base H3 has sequence parallelism. VDN was reproduced with a separate K5 overlay, while the normal serving route here accepts TP and rejects SP. Porting the overlay path needs multi-rank validation. | `--tensor-parallel-size` for this route. |
+| C2. Reverse AICPU | The production VDN path needs the reverse exchange and its AICPU payload after C1. | No VDN switch. |
+| C3. Gather bridge | The fused gather and linear bridge needs the VDN parallel row layout and state contract. | No VDN switch. |
+| C4. All-to-all pack | The framework has a packed QKV exchange. VDN still needs C1 and its own gate/state packing. | `VLLM_OMNI_PACKED_QKV=1` for supported Ulysses paths. |
+| C5. QKV auxiliary overlap | Pending a stream and lifetime contract for the VDN QKV exchange. | No VDN switch. |
+| C6. Reverse overlap | Pending the reverse path and multi-rank timing. | No VDN switch. |
+| D1. Quantized BMM and SwiGLU | Base H3 has an FC1/SwiGLU route. The VDN Ascend route needs a compatible quantized operator and checkpoint validation. | No VDN switch. |
+| D2. Split norm, RoPE and concat | H3 has a fused split/norm/RoPE path. The G3-specific Ascend provider integration remains pending. | No G3-specific switch. |
+| D3. Modulation | Indexed modulation is in the model. The G3 kernel and its VDN parity remain pending. | No G3-specific switch. |
+| D4. Weight NZ | The Ascend VDN serving contract currently requires BF16. The proposed quantized NZ layout needs a compatible checkpoint and D1. | No G3-specific switch. |
+| D5. Linear epilogue | The VDN-specific epilogue needs the intended linear output and communication layout. | No G3-specific switch. |
+
+### Loading, media and follow-on experiments
+
+| Item | Current state and next dependency | Feature switch |
+| --- | --- | --- |
+| E1. Resident and offloaded components | VDN Ascend requires a resident DiT. G3 placement of other components and a layerwise VDN weight-loading plan remain pending. | Existing component offload settings, subject to the resident DiT rule. |
+| E2. AdaLN cache and warm steps | H3 has an AdaLN cache. G3 warm-step setup and timing for the Ref2VA workload remain pending. | `minimax_h3_ref_adaln_cache_path` in `--cache-config` for the Ref2VA cache. |
+| E3. VAE encoder | H3 has a VAE encoder. The G3 encoder overlay and reference-media parity remain pending. | No G3-specific switch. |
+| E4. VAE decoder | H3 has tiled and parallel decode settings. The G3 Ref2VA combination still needs device and media validation. | `--vae-patch-parallel-size`, `--vae-parallel-mode tile`. |
+| E5. Qwen3-VL vision SP | The H3 text encoder path exists. A G3 vision SP overlay and uneven-input parity remain pending. | No G3 vision SP switch. |
+| E6. Audio decode | The H3 pipeline decodes audio. G3 scheduling and A/V synchronization have yet to be measured for this route. | No G3-specific switch. |
+| E7. Video decode | The H3 pipeline decodes video. G3 decode and streaming integration remain pending. | Existing VAE settings, as in E4. |
+| E8. MP4 preencode | The H3 request path already exposes preencoding. The G3 codec and output timing still need a Ref2VA run. | Request extra `preencode_mp4`, with optional `preencode_batch_frames`. |
+| G1. Reference KV isolation | Base H3 has isolation, but VDN currently rejects it because both branches need their reference rows. | Base H3 uses `--kv-isolate`. No VDN switch. |
+| G2. DiTCache | Base H3 has CacheDiT integration. G3 step and quality validation for VDN remain pending. | No validated G3 VDN recipe. |
+| G3. XAttention and AdaBSA v2 | Pending. The current sparse provider uses the Eagle block-score and mask contract. | No G3-specific switch. |
+
+### Config and validation
+
+| Item | Current state | Feature switch |
+| --- | --- | --- |
+| F1. Config recipe | The BSA recipe above uses the existing typed role config. A recipe spanning G3 linear, parallel, fusion and runtime settings still depends on those implementations. | `--diffusion-attention-config`. |
+| F2. Preflight | Strict paging checks the first window. Service-wide startup and memory checks remain pending. | `vdn_npu_eagle_require_paged`. |
+| F3. Engagement | Full denoise passes report Eagle counts. Step-mode and other G3 operations are pending. | `H3_OPT_ENGAGEMENT=1`. |
+| F4. Precision | CPU parity and NPU tests cover the Eagle contracts. Long-geometry NPU, 50-layer and decoded-media checks remain pending. | Use `vdn_npu_sparsity: 0.0` for exact window attention and matching positive sparsity for BSA mask parity. |
+| F5. Profiling | Opt-in single-layer A/B is ready to run. Layer-by-layer and end-to-end device evidence remain pending. | `VLLM_TEST_VDN_G3_PROFILE=1`. |
+| F6. Fallback matrix | The Eagle options and their fallbacks are documented above. Extend the matrix when other G3 routes land. | Roll back each switch independently. |
+| F7. Rollout | The BSA changes are staged behind separate options. The first gate is the 768p device run, followed by full denoise and media checks. | Start with the default PyTorch pack and enable experimental options one at a time. |

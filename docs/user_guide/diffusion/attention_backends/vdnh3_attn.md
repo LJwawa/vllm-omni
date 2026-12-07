@@ -69,6 +69,9 @@ different step count, shift, or sampler are rejected.
 
 ## Ascend window attention
 
+The [VDN G3 progress tracker](vdn_g3_optimization_progress.md) lists the
+optimization switches and validation status.
+
 The Ascend implementation uses BF16, one packed request per DiT forward,
 tensor parallelism, and a resident DiT. Use an Ascend runtime with
 `torch_npu` and the VDN frontend from [FLA-NPU PR #1394](https://github.com/flashserve/flash-linear-attention-npu/pull/1394)
