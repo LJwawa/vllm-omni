@@ -98,14 +98,18 @@ use PyTorch NPU primitives. Identical legal K/V pages are packed and pooled once
 and each window reads its rows and mask for the TND Eagle consumer. Larger
 plans and other head geometries use per-window preprocessing.
 
-With the PyTorch pack, `vdn_npu_eagle_pack_q_view: true` borrows a contiguous
-query span when the grouped order permits it. The default is `false`.
+With the PyTorch or `triton_page` pack, `vdn_npu_eagle_pack_q_view: true`
+borrows a contiguous query span when the grouped order permits it.
+The default is `false`.
 
 Set `vdn_npu_eagle_paged: true` to pass all sparse windows in one call to
-`eagle_block_sparse_attention_paged`. Both pack backends produce
+`eagle_block_sparse_attention_paged`. Each pack backend produces
 head-contiguous NPSD storage. The paged kernel receives the INT32 page table
 and true per-window lengths. Dense prefix and anchor windows use FlashAttention.
 `vdn_npu_sparsity: 0.0` keeps every legal block for numerical validation.
+The experimental `vdn_npu_eagle_pack_backend: triton_page` uses a page
+kernel for layouts with up to two contiguous source runs per KV page
+and falls back to PyTorch for other layouts.
 
 The paged route requires Ascend 910B4, Triton Ascend and the MindIE-SD
 plugin plus matching Eagle OPP from

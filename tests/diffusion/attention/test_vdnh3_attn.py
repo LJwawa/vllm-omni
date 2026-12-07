@@ -65,7 +65,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         options["vdn_npu_eagle_fused_pool"] = fused_pool
         options["vdn_npu_eagle_fused_postprocess"] = True
         options["vdn_npu_eagle_paged"] = True
-        options["vdn_npu_eagle_pack_backend"] = "triton"
+        options["vdn_npu_eagle_pack_backend"] = "triton_page"
         options["vdn_npu_eagle_pack_q_view"] = True
     config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
     spec, _ = config.resolve_with_source("minimax_h3.dit")
@@ -92,7 +92,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         eagle_fused_pool=fused_pool,
         eagle_fused_postprocess=fused_pool,
         eagle_paged=fused_pool,
-        eagle_pack_backend="triton" if fused_pool else "torch",
+        eagle_pack_backend="triton_page" if fused_pool else "torch",
         eagle_pack_q_view=fused_pool,
     )
     dense_metadata = AttentionMetadata(extra={"valid_kv_length": 5})

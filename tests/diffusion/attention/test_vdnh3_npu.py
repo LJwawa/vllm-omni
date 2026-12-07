@@ -191,7 +191,7 @@ def test_eagle_full_cover_disables_pruning(monkeypatch, fused_pool):
     torch.testing.assert_close(actual, _reference(q, k, v, window, 0.07))
 
 
-def _shared_pool_inputs(device):
+def _shared_pool_inputs(device, *, paged=False):
     # The same physical page is referenced by two windows and contains a gap.
     # Both Q windows and one of the K pages are shorter than a full block.
     page = torch.cat((torch.arange(61), torch.arange(65, 132)))
@@ -204,7 +204,7 @@ def _shared_pool_inputs(device):
     def no_protection(keys, start, stop):
         return torch.zeros(((stop - start + 127) // 128, (keys.numel() + 127) // 128), dtype=torch.bool)
 
-    plan = plan_eagle_preprocess(groups, 201, device, no_protection)
+    plan = plan_eagle_preprocess(groups, 201, device, no_protection, paged=paged)
     assert plan is not None
     assert plan.q_records.tolist() == [[0, 128], [128, 2], [130, 66]]
     assert plan.k_records.tolist() == [[0, 128], [128, 2]]
@@ -261,6 +261,22 @@ def test_eagle_pack_borrows_contiguous_query_span(contiguous):
 
 
 @pytest.mark.cpu
+def test_eagle_paged_pack_describes_physical_pages_without_reordering():
+    (q, k, v), plan, _, _ = _shared_pool_inputs(torch.device("cpu"), paged=True)
+    assert plan.k_page_runs.tolist() == [[0, 61, 65, 67], [199, 2, 0, 0]]
+    grouped = [(5, 10, torch.tensor([0, 1, 4, 5, 8, 9]))]
+    split_plan = plan_eagle_preprocess(
+        grouped, 10, q.device, lambda *_: torch.zeros((1, 1), dtype=torch.bool), paged=True
+    )
+    assert split_plan is not None and split_plan.k_page_runs is None
+    args = (q, k, v, plan.q_index, plan.k_index, True)
+    actual = pack_eagle_qkv(*args, "triton_page", plan.k_page_runs)
+    for packed, expected in zip(actual, pack_eagle_qkv(*args), strict=True):
+        assert torch.equal(packed, expected)
+    torch.library.opcheck(pack_eagle_qkv, (*args, "triton_page", plan.k_page_runs))
+
+
+@pytest.mark.cpu
 def test_eagle_grouped_score_and_mask_counts():
     groups = [0, 2, 1, 2, 0, 0, 2, 1, 1, 1, 2, 4]
     q, k = (torch.tensor(rows, dtype=torch.bfloat16).view(-1, 1, 1) for rows in ([1, 1, 2], [3, 1]))
@@ -279,18 +295,18 @@ def test_eagle_grouped_score_and_mask_counts():
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
-@pytest.mark.parametrize("kv_head_major", [False, True])
-def test_eagle_pool_npu_matches_reference(kv_head_major):
+@pytest.mark.parametrize(("kv_head_major", "backend"), [(False, "triton"), (True, "triton"), (True, "triton_page")])
+def test_eagle_pool_npu_matches_reference(kv_head_major, backend):
     from vllm.triton_utils import HAS_TRITON
 
     pytest.importorskip("torch_npu")
     if not HAS_TRITON:
         pytest.skip("Triton Ascend is required")
-    (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("npu"))
-    packed = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend="triton")
+    (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("npu"), paged=kv_head_major)
+    packed = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend, plan.k_page_runs)
     reference = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend="torch")
     for actual, expected_pack in zip(packed, reference, strict=True):
-        assert torch.equal(actual, expected_pack)
+        assert torch.equal(actual.view(torch.int16), expected_pack.view(torch.int16))
     q_packed, k_bank, v_bank = packed
     kt, vt = (k_bank.transpose(0, 1), v_bank.transpose(0, 1)) if kv_head_major else (k_bank, v_bank)
     torch.testing.assert_close(kt[:128].cpu(), k.cpu()[page], atol=0, rtol=0)

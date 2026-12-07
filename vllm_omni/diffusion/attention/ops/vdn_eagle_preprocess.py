@@ -41,6 +41,22 @@ class EaglePreprocessPlan:
     key_lengths: tuple[int, ...]
     windows: dict[int, EagleJob]
     q_span: slice | None
+    k_page_runs: torch.Tensor | None
+
+
+def _describe_eagle_page_runs(pages: Sequence[tuple[int, ...]]) -> list[tuple[int, int, int, int]] | None:
+    """Describe each physical page as up to two runs in its existing row order."""
+    records = []
+    for page in pages:
+        breaks = [i for i in range(1, len(page)) if page[i] != page[i - 1] + 1]
+        if len(breaks) > 1:
+            return None
+        if breaks:
+            split = breaks[0]
+            records.append((page[0], split, page[split], len(page) - split))
+        else:
+            records.append((page[0], len(page), 0, 0))
+    return records
 
 
 def plan_eagle_preprocess(
@@ -114,6 +130,7 @@ def plan_eagle_preprocess(
     q_span = (
         slice(q_start, q_start + len(q_index)) if all(row == q_start + i for i, row in enumerate(q_index)) else None
     )
+    page_runs = _describe_eagle_page_runs(list(pages)) if paged else None
     return EaglePreprocessPlan(
         torch.tensor(q_index, dtype=torch.int32, device=device),
         torch.tensor(k_index, dtype=torch.int32, device=device),
@@ -127,6 +144,7 @@ def plan_eagle_preprocess(
         tuple(kv_len for _, _, _, kv_len, _, _ in window_data),
         planned_windows,
         q_span,
+        torch.tensor(page_runs, dtype=torch.int32, device=device) if page_runs is not None else None,
     )
 
 
@@ -141,6 +159,46 @@ def eagle_preprocess_npu_supported(query: torch.Tensor, key: torch.Tensor, value
 
 
 if HAS_TRITON:
+
+    @triton.jit
+    def _copy_eagle_page_run(
+        source, output, start, length, write_rows, row_stride: tl.constexpr, head_stride: tl.constexpr, head
+    ):
+        row = tl.arange(0, 128)
+        dim = tl.arange(0, 128)
+        # After forming the run base, all addresses are affine in row and dim.
+        source_base = source + start.to(tl.int64) * row_stride + head * head_stride
+        data = tl.load(source_base + row[:, None] * row_stride + dim[None, :], row[:, None] < length, other=0)
+        tl.store(output + row[:, None] * 128 + dim[None, :], data, row[:, None] < write_rows)
+
+    @triton.jit
+    def _pack_eagle_kv_pages_kernel(
+        key,
+        value,
+        page_runs,
+        k_out,
+        v_out,
+        pages,
+        k_stride_t: tl.constexpr,
+        k_stride_h: tl.constexpr,
+        v_stride_t: tl.constexpr,
+        v_stride_h: tl.constexpr,
+    ):
+        task = tl.program_id(0)
+        page, head = task // 7, task % 7
+        record = page_runs + page * 4
+        start = tl.load(record)
+        length = tl.load(record + 1)
+        remaining = tl.load(record + 3)
+        offset = (head * pages + page).to(tl.int64) * (128 * 128)
+        first_write_rows = tl.where(remaining == 0, 128, length)
+        _copy_eagle_page_run(key, k_out + offset, start, length, first_write_rows, k_stride_t, k_stride_h, head)
+        _copy_eagle_page_run(value, v_out + offset, start, length, first_write_rows, v_stride_t, v_stride_h, head)
+        if remaining > 0:
+            start = tl.load(record + 2)
+            offset += length * 128
+            _copy_eagle_page_run(key, k_out + offset, start, remaining, 128 - length, k_stride_t, k_stride_h, head)
+            _copy_eagle_page_run(value, v_out + offset, start, remaining, 128 - length, v_stride_t, v_stride_h, head)
 
     @triton.jit
     def _pack_eagle_qkv_kernel(
@@ -255,15 +313,36 @@ def pack_eagle_qkv(
     k_index: torch.Tensor,
     kv_head_major: bool = False,
     backend: str = "torch",
+    k_page_runs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack TND queries and KV in TND or head-contiguous NPSD."""
-    if backend not in ("torch", "triton"):
+    if backend not in ("torch", "triton", "triton_page"):
         raise ValueError(f"Unsupported Eagle pack backend {backend!r}")
+    triton_supported = (
+        backend != "torch"
+        and eagle_preprocess_npu_supported(query, key, value)
+        and query.size(0) == key.size(0) == value.size(0)
+    )
+    pages, extra_rows = divmod(k_index.numel(), BLOCK_SIZE)
     if (
-        backend == "torch"
-        or not eagle_preprocess_npu_supported(query, key, value)
-        or not query.size(0) == key.size(0) == value.size(0)
+        backend == "triton_page"
+        and triton_supported
+        and kv_head_major
+        and pages
+        and not extra_rows
+        and k_page_runs is not None
+        and k_page_runs.shape == (pages, 4)
+        and k_page_runs.dtype == torch.int32
+        and k_page_runs.device == key.device
+        and k_page_runs.is_contiguous()
     ):
+        k_out = key.new_empty((7, pages * BLOCK_SIZE, 128))
+        v_out = value.new_empty(k_out.shape)
+        _pack_eagle_kv_pages_kernel[(pages * 7,)](
+            key, value, k_page_runs, k_out, v_out, pages, *key.stride()[:2], *value.stride()[:2]
+        )
+        return _gather_eagle_query(query, q_index), k_out, v_out
+    if backend != "triton" or not triton_supported:
         invalid = k_index < 0
         safe = k_index.clamp_min(0)
         packed_key = key.index_select(0, safe).masked_fill_(invalid[:, None, None], 0)
@@ -271,8 +350,7 @@ def pack_eagle_qkv(
         if kv_head_major:
             packed_key = packed_key.transpose(0, 1).contiguous()
             packed_value = packed_value.transpose(0, 1).contiguous()
-        packed_query = query.index_select(0, q_index) if q_index.numel() else query.new_empty((0, *query.shape[1:]))
-        return packed_query, packed_key, packed_value
+        return _gather_eagle_query(query, q_index), packed_key, packed_value
     q_out, k_out, v_out = _pack_shapes(query, key, value, q_index, k_index, kv_head_major)
     tile_rows = 8
     q_tiles, k_tiles = triton.cdiv(q_index.numel(), tile_rows), triton.cdiv(k_index.numel(), tile_rows)
@@ -302,6 +380,10 @@ def pack_eagle_qkv(
     return q_out, k_out, v_out
 
 
+def _gather_eagle_query(query: torch.Tensor, q_index: torch.Tensor) -> torch.Tensor:
+    return query.index_select(0, q_index) if q_index.numel() else query.new_empty((0, *query.shape[1:]))
+
+
 @pack_eagle_qkv.register_fake
 def _pack_shapes(
     query: torch.Tensor,
@@ -311,6 +393,7 @@ def _pack_shapes(
     k_index: torch.Tensor,
     kv_head_major: bool = False,
     backend: str = "torch",
+    k_page_runs: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     def kv_shape(tensor: torch.Tensor) -> tuple[int, int, int]:
         heads, dim = tensor.shape[1:]

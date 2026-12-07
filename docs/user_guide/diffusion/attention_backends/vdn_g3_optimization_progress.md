@@ -9,7 +9,7 @@ underlying provider and its hardware requirements.
 
 | Item | Status | Feature switch and fallback |
 | --- | --- | --- |
-| B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default) or `triton` for the previous kernel. An unsupported Triton pack uses PyTorch. |
+| B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default), `triton` (previous kernel), or `triton_page` (experimental). Unsupported packs use PyTorch. |
 | B2. Shared KV and block table | Already implemented. Ordered 128-token pages are deduplicated within a layer. | `vdn_npu_eagle_paged: true` or `vdn_npu_eagle_fused_pool: true` on eligible inputs. The ordinary per-window provider is the fallback. |
 | B3. Paged consumer | Already implemented. One call consumes sparse windows and the shared NPSD bank. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
 | B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
@@ -45,7 +45,7 @@ and four-stage preprocessing around 3 ms/layer.
 
 ### B1. Query view
 
-Set `vdn_npu_eagle_pack_q_view: true` with the `torch` pack to reuse a
+Set `vdn_npu_eagle_pack_q_view: true` with the `torch` or `triton_page` pack to reuse a
 contiguous query span in grouped job order. Default is `false`. If grouping
 reorders rows or the input is strided, pack gathers the original rows.
 No changes to the KV layout, page table, masks or output order are needed.
@@ -55,3 +55,18 @@ rows. With a contiguous BF16 input this avoids approximately 126 MB of
 logical reads and writes per layer. CPU tests verify shared storage on
 the supported path, exact output and the strided/reordered fallbacks.
 NPU view compatibility and timing are pending.
+
+### B1. Paged KV pack
+
+Set `vdn_npu_eagle_pack_backend: triton_page` with
+`vdn_npu_eagle_paged: true` to test the page kernel. The CPU planner caches
+up to two contiguous source runs per physical page. A device program
+handles one page and one head, copying K and V directly to NPSD and zeroing
+the unused page tail. Plans with a more fragmented page use the PyTorch
+pack. The old row-index Triton implementation remains available as `triton`.
+
+The reconstructed Ref2VA case has 1,111 one-run pages and 12 two-run pages.
+CPU tests cover exact metadata, fallback output and custom-op shape
+registration. The hardware test checks the page kernel bit for bit against
+PyTorch for split pages, tail padding and strided input. Ascend compilation
+and latency are pending.

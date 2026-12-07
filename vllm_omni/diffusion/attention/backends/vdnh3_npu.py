@@ -214,9 +214,11 @@ def _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity, *, kv_head_
 def _pack_eagle_plan(query, key, value, plan, backend, q_view, *, kv_head_major=False):
     # The planned span is in grouped Q order. Keep the view outside the
     # custom op, whose outputs must own storage independently of its inputs.
-    use_view = q_view and backend == "torch" and plan.q_span is not None and query.is_contiguous()
+    use_view = q_view and backend != "triton" and plan.q_span is not None and query.is_contiguous()
     q_index = plan.q_index[:0] if use_view else plan.q_index
-    q_packed, k_bank, v_bank = pack_eagle_qkv(query, key, value, q_index, plan.k_index, kv_head_major, backend)
+    q_packed, k_bank, v_bank = pack_eagle_qkv(
+        query, key, value, q_index, plan.k_index, kv_head_major, backend, plan.k_page_runs
+    )
     return (query[plan.q_span] if use_view else q_packed), k_bank, v_bank
 
 

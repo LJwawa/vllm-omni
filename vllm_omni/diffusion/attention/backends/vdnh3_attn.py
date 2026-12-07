@@ -237,9 +237,9 @@ class VDNAttentionImpl(FlashAttentionImpl):
         if not isinstance(eagle_paged, bool) or (eagle_paged and provider != "eagle_bsa"):
             raise ValueError("vdn_npu_eagle_paged is a boolean option for the eagle_bsa provider")
         if eagle_pack_backend is not None and (
-            eagle_pack_backend not in ("torch", "triton") or provider != "eagle_bsa"
+            eagle_pack_backend not in ("torch", "triton", "triton_page") or provider != "eagle_bsa"
         ):
-            raise ValueError("vdn_npu_eagle_pack_backend must be 'torch' or 'triton' for eagle_bsa")
+            raise ValueError("vdn_npu_eagle_pack_backend must be 'torch', 'triton' or 'triton_page' for eagle_bsa")
         if not isinstance(eagle_pack_q_view, bool) or (eagle_pack_q_view and provider != "eagle_bsa"):
             raise ValueError("vdn_npu_eagle_pack_q_view is a boolean option for the eagle_bsa provider")
         super().__init__(*args, backend_kwargs=options or None, **kwargs)
