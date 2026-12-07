@@ -2577,15 +2577,17 @@ class AttentionSpec:
     vdn_npu_provider: str | None = None
     vdn_npu_sparsity: float | None = None
     vdn_npu_eagle_fused_pool: bool = False
+    vdn_npu_eagle_fused_postprocess: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.backend, str):
             raise TypeError(f"Expected str for AttentionSpec.backend, got {type(self.backend)!r}")
-        if not isinstance(self.vdn_npu_eagle_fused_pool, bool) or (
-            self.vdn_npu_eagle_fused_pool
-            and (self.backend.upper() != "VDNH3_ATTN" or self.vdn_npu_provider != "eagle_bsa")
-        ):
-            raise ValueError("vdn_npu_eagle_fused_pool is a boolean option for VDNH3_ATTN with the eagle_bsa provider")
+        for option in ("vdn_npu_eagle_fused_pool", "vdn_npu_eagle_fused_postprocess"):
+            enabled = getattr(self, option)
+            if not isinstance(enabled, bool) or (
+                enabled and (self.backend.upper() != "VDNH3_ATTN" or self.vdn_npu_provider != "eagle_bsa")
+            ):
+                raise ValueError(f"{option} is a boolean option for VDNH3_ATTN with the eagle_bsa provider")
         if self.vdn_npu_provider is not None or self.vdn_npu_sparsity is not None:
             if self.backend.upper() != "VDNH3_ATTN":
                 raise ValueError("vdn_npu_provider and vdn_npu_sparsity require VDNH3_ATTN")
@@ -2661,6 +2663,8 @@ class AttentionSpec:
             kw["vdn_npu_sparsity"] = self.vdn_npu_sparsity
         if self.vdn_npu_eagle_fused_pool:
             kw["vdn_npu_eagle_fused_pool"] = self.vdn_npu_eagle_fused_pool
+        if self.vdn_npu_eagle_fused_postprocess:
+            kw["vdn_npu_eagle_fused_postprocess"] = self.vdn_npu_eagle_fused_postprocess
         if self.backend.upper() == "FASTVIDEO_VSA" and self.fastvideo_vsa_provider != "auto":
             kw["provider"] = self.fastvideo_vsa_provider
         if self.fastvideo_vsa_precision != "bf16":
@@ -2865,6 +2869,7 @@ class AttentionConfig:
             "vdn_npu_provider",
             "vdn_npu_sparsity",
             "vdn_npu_eagle_fused_pool",
+            "vdn_npu_eagle_fused_postprocess",
             "name",
             "config",
         }

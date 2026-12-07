@@ -10,6 +10,12 @@ import torch.nn.functional as F
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends import vdnh3_npu
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout, window_plan
+from vllm_omni.diffusion.attention.ops.vdn_eagle_postprocess import (
+    EaglePackedOutput,
+    eagle_restore_gate,
+    plan_eagle_restore,
+    postprocess_eagle,
+)
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
     eagle_grouped_score,
     eagle_pool_blocks,
@@ -270,6 +276,85 @@ def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch):
         assert torch.equal(actual_mask, ref_mask)
     torch.testing.assert_close(actual, reference, atol=0, rtol=0)
     assert torch.count_nonzero(actual[:, window.used :]) == 0
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("spans", [[(1, 4, False)], [(0, 3, True), (2, 4, False)], [(0, 3, True)]])
+def test_eagle_restore_rejects_invalid_ownership(spans):
+    with pytest.raises(ValueError, match="Eagle output spans"):
+        plan_eagle_restore(spans, 4, torch.device("cpu"))
+
+
+def _restore_inputs(device, gated):
+    spans = [(3, 5, False), (1, 3, True), (5, 7, True), (0, 1, False)]
+    plan = plan_eagle_restore(spans, 7, device)
+    assert plan.source.tolist() == [2, -1, -2, 0, 1, -3, -4]
+    natural = torch.arange(7 * 7 * 128, dtype=torch.float32).view(7, 7, 128).div(-97).bfloat16()
+    gate = (torch.arange(70, dtype=torch.float32).view(7, 10).T / 69).bfloat16() if gated else None
+    expected = natural if gate is None else natural * gate[:7, :, None]
+    expected = F.pad(expected, (0, 0, 0, 0, 0, 3))
+    packed = EaglePackedOutput(natural[[3, 4, 0]].to(device), natural[[1, 2, 5, 6]].to(device), plan)
+    return packed, gate.to(device) if gate is not None else None, expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("gated", [False, True])
+def test_eagle_postprocess_matches_natural_gating(gated):
+    packed, gate, expected = _restore_inputs(torch.device("cpu"), gated)
+    result = postprocess_eagle(packed, gate, 10)
+    assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
+    torch.library.opcheck(eagle_restore_gate, (packed.attended, packed.dense, packed.plan.source, gate, 10))
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_eagle_postprocess_npu_bitwise_and_async():
+    from vllm.triton_utils import HAS_TRITON
+
+    pytest.importorskip("torch_npu")
+    if not HAS_TRITON:
+        pytest.skip("Triton Ascend is required")
+    expected_results = []
+    for _ in range(3):
+        stream = torch.npu.Stream()
+        with torch.npu.stream(stream):
+            packed, gate, expected = _restore_inputs(torch.device("npu"), gated=True)
+            result = postprocess_eagle(packed, gate, 10)
+            assert packed.plan.verified[(10, 7, 128, True)]
+            repeated = postprocess_eagle(packed, gate, 10)
+            del packed, gate
+        expected_results.append((stream, result, repeated, expected))
+    for stream, result, repeated, expected in expected_results:
+        stream.synchronize()
+        assert torch.equal(result.cpu().view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(repeated.cpu().view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("fused_pool,full_cover", [(False, False), (True, False), (False, True)])
+def test_eagle_deferred_postprocess_window_dispatch(monkeypatch, fused_pool, full_cover):
+    window = VDNLayout(25, 3, 5, 5, 1, 4, 0, 5 if full_cover else 1, "both")
+    rng = torch.Generator().manual_seed(3)
+    q, k, v = [torch.randn(1, 29, 7, 128, generator=rng).bfloat16() for _ in range(3)]
+    gate = torch.rand(29, 7, generator=rng).bfloat16()
+    # Explicitly exercise invalid padding gates. They must never affect output.
+    gate[window.used :] = torch.nan
+    calls = []
+
+    def capture(packed, gate, total):
+        calls.append(packed)
+        return postprocess_eagle(packed, gate, total)
+
+    monkeypatch.setattr(vdnh3_npu, "_mindie_ops", lambda: SimpleNamespace(eagle_block_sparse_attention=_eagle))
+    monkeypatch.setattr(vdnh3_npu, "postprocess_eagle", capture)
+    kwargs = dict(provider="eagle_bsa", softmax_scale=0.07, sparsity=0.8, eagle_fused_pool=fused_pool)
+    reference = vdnh3_npu.vdn_window_attention_npu(q, k, v, window, **kwargs)
+    reference[:, : window.used] *= gate[None, : window.used, :, None]
+    actual = vdnh3_npu.vdn_window_attention_npu(
+        q, k, v, window, eagle_fused_postprocess=True, vdn_softmax_gate=gate, **kwargs
+    )
+    assert len(calls) == 1
+    assert bool(calls[0].attended.size(0)) is not full_cover
+    assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
 
 
 @pytest.mark.cpu

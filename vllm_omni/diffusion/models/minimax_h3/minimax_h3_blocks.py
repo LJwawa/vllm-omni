@@ -27,7 +27,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
-from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDN_SOFTMAX_GATE_KEY, VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
@@ -361,6 +361,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        vdn_softmax_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run packed attention as a small eager island.
 
@@ -451,6 +452,8 @@ class MiniMaxH3Attention(nn.Module):
             extra[REFERENCE_ISOLATION] = (reference_isolation, reference_kv_compact)
         if vdn_window is not None:
             extra["vdn_window"] = vdn_window
+            if vdn_softmax_gate is not None:
+                extra[VDN_SOFTMAX_GATE_KEY] = vdn_softmax_gate
         if reference_kv_compact:
             extra["minimax_h3_compact_reference_rows"] = reference_rows
         if reference_kv_state is not None:
@@ -565,6 +568,16 @@ class MiniMaxH3Attention(nn.Module):
             gate_compress = gate_result[0] if isinstance(gate_result, tuple) else gate_result
             gate_compress = gate_compress.view(total, self.num_heads, self.head_dim)
 
+        fused_vdn_gate = False
+        vdn_softmax_gate = None
+        if self.vdn is not None:
+            # VDN uses TP, so the gate and Eagle window rows are already on
+            # the same rank. Use the backend selected for this denoise step.
+            spec = self.attention.effective_attention()[2]
+            fused_vdn_gate = getattr(spec, "vdn_npu_eagle_fused_postprocess", False)
+            if fused_vdn_gate and self.vdn.softmax_gate is not None:
+                vdn_softmax_gate = self.vdn.softmax_gate(x).to(q.dtype)
+
         # Each request contributes a document for its rows plus one for any
         # nonempty alignment padding. Local/Ulysses backends unpad it, while
         # Ring keeps aligned rows for fixed-size P2P buffers.
@@ -587,8 +600,9 @@ class MiniMaxH3Attention(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            vdn_softmax_gate=vdn_softmax_gate,
         )
-        if self.vdn is not None:
+        if self.vdn is not None and not fused_vdn_gate:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
         out, _ = self.out_proj(out)

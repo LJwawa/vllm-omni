@@ -14,6 +14,12 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout, window_plan, windowed_attention
 from vllm_omni.diffusion.attention.ops.rainfusion_hybrid import _pool
+from vllm_omni.diffusion.attention.ops.vdn_eagle_postprocess import (
+    EaglePackedOutput,
+    EagleRestorePlan,
+    plan_eagle_restore,
+    postprocess_eagle,
+)
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import BLOCK_SIZE as _EAGLE_BLOCK_SIZE
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
     EaglePreprocessPlan,
@@ -39,6 +45,15 @@ def _eagle_preprocess_plan(window: VDNLayout, device: torch.device) -> EaglePrep
 
 
 atexit.register(_eagle_preprocess_plan.cache_clear)
+
+
+@lru_cache(maxsize=16)
+def _eagle_restore_plan(window: VDNLayout, device: torch.device) -> EagleRestorePlan:
+    spans = [(start, stop, indices is None) for start, stop, indices in window_plan(window, torch.device("cpu"))]
+    return plan_eagle_restore(spans, window.used, device)
+
+
+atexit.register(_eagle_restore_plan.cache_clear)
 
 
 def _mindie_ops():
@@ -155,11 +170,13 @@ def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
     return selected.to(torch.int8).contiguous()
 
 
-def _eagle_window(query, key, value, window, scale, sparsity, fused_pool):
+def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_postprocess, softmax_gate):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
     eagle_attention = _mindie_ops().eagle_block_sparse_attention
-    out = torch.zeros_like(query)
+    restore_plan = _eagle_restore_plan(window, query.device) if fused_postprocess else None
+    out = torch.zeros_like(query) if restore_plan is None else None
+    sparse_outputs, dense_outputs = [], []
     key, value = key[:, : window.used], value[:, : window.used]
     plan = None
     if (
@@ -203,8 +220,19 @@ def _eagle_window(query, key, value, window, scale, sparsity, fused_pool):
             actual_seq_lengths=[q.shape[1]],
             actual_seq_lengths_kv=[k.shape[1]],
         )
-        out[:, start:stop] = result.unsqueeze(0)
-    return out
+        if out is not None:
+            out[:, start:stop] = result.unsqueeze(0)
+        else:
+            (dense_outputs if indices is None else sparse_outputs).append(result)
+    if out is not None:
+        return out
+
+    assert restore_plan is not None
+    empty = query.new_empty((0, *query.shape[2:]))
+    attended = torch.cat(sparse_outputs) if len(sparse_outputs) > 1 else next(iter(sparse_outputs), empty)
+    dense = torch.cat(dense_outputs) if len(dense_outputs) > 1 else next(iter(dense_outputs), empty)
+    packed = EaglePackedOutput(attended, dense, restore_plan)
+    return postprocess_eagle(packed, softmax_gate, query.shape[1]).unsqueeze(0)
 
 
 def vdn_window_attention_npu(
@@ -218,6 +246,8 @@ def vdn_window_attention_npu(
     laser_input_scale: float = 1.0,
     sparsity: float = 0.0,
     eagle_fused_pool: bool = False,
+    eagle_fused_postprocess: bool = False,
+    vdn_softmax_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -243,5 +273,15 @@ def vdn_window_attention_npu(
     if provider == "laser":
         return _laser_window(query, key, value, window, softmax_scale, laser_input_scale)
     if provider == "eagle_bsa":
-        return _eagle_window(query, key, value, window, softmax_scale, sparsity, eagle_fused_pool)
+        return _eagle_window(
+            query,
+            key,
+            value,
+            window,
+            softmax_scale,
+            sparsity,
+            eagle_fused_pool,
+            eagle_fused_postprocess,
+            vdn_softmax_gate,
+        )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

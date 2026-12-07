@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -145,6 +146,53 @@ def test_h3_project_qkv_retains_raw_qk_for_vdn(monkeypatch, has_vdn, route):
             attention._project_qkv(x, rope_table)
     elif route == "eagle":
         assert q_raw is None and k_raw is None
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_h3_vdn_passes_the_softmax_gate_to_eagle_once(fused):
+    from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDN_SOFTMAX_GATE_KEY, VDNLayout
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+
+    class Backend:
+        supports_prefix_kv_slicing = True
+
+        @staticmethod
+        def supports_packed_mask_free():
+            return False
+
+    gate = torch.full((4, 1), 0.25, dtype=torch.bfloat16)
+    softmax_gate = Mock(return_value=gate)
+
+    def apply_gate(out, x):
+        return out * softmax_gate(x).unsqueeze(-1)
+
+    attention = object.__new__(MiniMaxH3Attention)
+    nn.Module.__init__(attention)
+    attention.to_gate_compress = None
+    attention.num_heads = 1
+    attention.head_dim = 128
+    attention.vdn = SimpleNamespace(softmax_gate=softmax_gate, gate_softmax=apply_gate, add_linear=lambda out, *_: out)
+    window = VDNLayout(3, 0, 0, 3, 1, 1, 0, 0)
+    q = torch.ones(4, 1, 128, dtype=torch.bfloat16)
+    q[3] = 0
+    x = torch.ones(4, 2, dtype=torch.bfloat16)
+    attention._project_qkv = Mock(return_value=(q, q, q, q, q))
+    attention.out_proj = Mock(side_effect=lambda out: (out, None))
+
+    def attend(query, key, value, metadata):
+        assert metadata.extra["vdn_window"] is window
+        if fused:
+            assert metadata.extra[VDN_SOFTMAX_GATE_KEY] is gate
+            return query * gate[None, :, :, None]
+        assert VDN_SOFTMAX_GATE_KEY not in metadata.extra
+        return query
+
+    attention.attention = Mock(side_effect=attend, use_ring=False)
+    spec = SimpleNamespace(vdn_npu_eagle_fused_postprocess=fused)
+    attention.attention.effective_attention.return_value = (attention.attention, Backend, spec)
+    result = attention(x, rope_table=None, cu_seqlens=torch.tensor([0, 3, 4]), max_seqlen=3, vdn_window=window)
+    torch.testing.assert_close(result, (q * gate.unsqueeze(-1)).view(4, 128), rtol=0, atol=0)
+    softmax_gate.assert_called_once_with(x)
 
 
 def test_h3_fused_rope_matches_reference_and_preserves_unrotated_dims():

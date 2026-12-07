@@ -96,6 +96,13 @@ use torch NPU primitives. Identical legal K/V pages are packed and pooled once,
 and each window reads its rows and mask for the TND Eagle consumer. Larger
 plans and other head geometries use per-window preprocessing.
 
+Set `vdn_npu_eagle_fused_postprocess: true` for deferred output restoration.
+Eagle collects window outputs before restoring natural token order, applying
+the BF16 softmax gate and zeroing padding. The Triton Ascend path fuses these
+operations for one to eight local heads of dimension 128. The first eager
+call for a new geometry checks the result bitwise against the Torch path.
+Torch restoration handles other layouts and geometries that fail this check.
+
 The explicit combination of `--task-type ref2va`, the official VDN adapter,
 and `VDNH3_ATTN` loads the FL2VA-trained adapter into the native Ref2VA
 transformer as an experimental transfer. Reference images, videos and audio
