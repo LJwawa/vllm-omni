@@ -248,9 +248,16 @@ def pack_eagle_qkv(
     q_index: torch.Tensor,
     k_index: torch.Tensor,
     kv_head_major: bool = False,
+    backend: str = "torch",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack TND queries and KV in TND or head-contiguous NPSD."""
-    if not eagle_preprocess_npu_supported(query, key, value) or not query.size(0) == key.size(0) == value.size(0):
+    if backend not in ("torch", "triton"):
+        raise ValueError(f"Unsupported Eagle pack backend {backend!r}")
+    if (
+        backend == "torch"
+        or not eagle_preprocess_npu_supported(query, key, value)
+        or not query.size(0) == key.size(0) == value.size(0)
+    ):
         invalid = k_index < 0
         safe = k_index.clamp_min(0)
         packed_key = key.index_select(0, safe).masked_fill_(invalid[:, None, None], 0)
@@ -296,6 +303,7 @@ def _pack_shapes(
     q_index: torch.Tensor,
     k_index: torch.Tensor,
     kv_head_major: bool = False,
+    backend: str = "torch",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     def kv_shape(tensor: torch.Tensor) -> tuple[int, int, int]:
         heads, dim = tensor.shape[1:]

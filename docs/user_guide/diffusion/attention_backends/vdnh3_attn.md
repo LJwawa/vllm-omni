@@ -90,14 +90,16 @@ flag with this DiT-specific configuration for the Flash Attention baseline:
 
 Set `vdn_npu_eagle_fused_pool: true` in the DiT configuration to opt into four
 preprocessing operators for sparse Eagle BF16 inputs with seven local heads
-and head dimension 128. Triton Ascend packs Q/K/V and pools the packed blocks,
+and head dimension 128. PyTorch NPU gathers Q/K/V by default. Set
+`vdn_npu_eagle_pack_backend: triton` to compare the previous Triton pack
+against `torch` on the same input. Triton Ascend pools the packed blocks,
 dividing tails by their valid row counts. Grouped scoring and mask selection
-use torch NPU primitives. Identical legal K/V pages are packed and pooled once,
+use PyTorch NPU primitives. Identical legal K/V pages are packed and pooled once,
 and each window reads its rows and mask for the TND Eagle consumer. Larger
 plans and other head geometries use per-window preprocessing.
 
 Set `vdn_npu_eagle_paged: true` to pass all sparse windows in one call to
-`eagle_block_sparse_attention_paged`. Triton packs the shared K/V directly to
+`eagle_block_sparse_attention_paged`. Both pack backends produce
 head-contiguous NPSD storage. The paged kernel receives the INT32 page table
 and true per-window lengths. Dense prefix and anchor windows use FlashAttention.
 `vdn_npu_sparsity: 0.0` keeps every legal block for numerical validation.

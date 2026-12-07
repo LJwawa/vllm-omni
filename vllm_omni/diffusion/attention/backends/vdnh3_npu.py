@@ -241,9 +241,10 @@ def _paged_eagle_window(
     sparsity: float,
     fused_postprocess: bool,
     softmax_gate: torch.Tensor | None,
+    pack_backend: str,
 ) -> torch.Tensor:
     q_packed, k_bank, v_bank = pack_eagle_qkv(
-        query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index, kv_head_major=True
+        query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index, kv_head_major=True, backend=pack_backend
     )
     heads = q_packed.shape[1]
     masks = (
@@ -279,7 +280,9 @@ def _paged_eagle_window(
     return output.unsqueeze(0)
 
 
-def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_postprocess, softmax_gate, paged):
+def _eagle_window(
+    query, key, value, window, scale, sparsity, fused_pool, fused_postprocess, softmax_gate, paged, pack_backend
+):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
     ops = _mindie_ops()
@@ -303,6 +306,7 @@ def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_
                     sparsity,
                     fused_postprocess,
                     softmax_gate,
+                    pack_backend,
                 )
             reason = "window geometry has no eligible sparse jobs or exceeds the shared page budget"
         logger.warning_once("VDN Eagle uses per-window BSA because %s", reason)
@@ -320,7 +324,9 @@ def _eagle_window(query, key, value, window, scale, sparsity, fused_pool, fused_
     ):
         plan = _eagle_preprocess_plan(window, query.device)
     if plan is not None:
-        q_packed, k_bank, v_bank = pack_eagle_qkv(query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index)
+        q_packed, k_bank, v_bank = pack_eagle_qkv(
+            query[0, : window.used], key[0], value[0], plan.q_index, plan.k_index, backend=pack_backend
+        )
         masks = _eagle_preprocess_masks(q_packed, k_bank, plan, scale, sparsity)
         logger.info_once("VDN Eagle uses four-stage RF preprocessing with shared KV pages")
     elif fused_pool and sparsity:
@@ -381,6 +387,7 @@ def vdn_window_attention_npu(
     eagle_fused_postprocess: bool = False,
     vdn_softmax_gate: torch.Tensor | None = None,
     eagle_paged: bool = False,
+    eagle_pack_backend: str = "torch",
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -410,5 +417,6 @@ def vdn_window_attention_npu(
             eagle_fused_postprocess,
             vdn_softmax_gate,
             eagle_paged,
+            eagle_pack_backend,
         )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

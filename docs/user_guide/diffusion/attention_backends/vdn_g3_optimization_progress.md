@@ -1,0 +1,44 @@
+# VDN G3 optimization progress
+
+The MiniMax-H3 Ref2VA / Ascend work starts at the shared-page Eagle BSA
+revision `9a7549506`. Each optimization is committed individually.
+The [VDNH3 guide](vdnh3_attn.md#ascend-window-attention) describes the
+underlying provider and its hardware requirements.
+
+## BSA
+
+| Item | Status | Feature switch and fallback |
+| --- | --- | --- |
+| B1. Four-stage preprocessing and pack fallback | Implemented. Both Eagle routes with a shared pack now default to PyTorch gather. | `vdn_npu_eagle_pack_backend: torch` (default) or `triton` for the previous kernel. An unsupported Triton pack uses PyTorch. |
+| B2. Shared KV and block table | Already implemented. Ordered 128-token pages are deduplicated within a layer. | `vdn_npu_eagle_paged: true` or `vdn_npu_eagle_fused_pool: true` on eligible inputs. The ordinary per-window provider is the fallback. |
+| B3. Paged consumer | Already implemented. One call consumes sparse windows and the shared NPSD bank. | `vdn_npu_eagle_paged: true` (default `false`). Requires eager Ascend 910B4 and the matching MindIE-SD plugin and OPP from PR #930. |
+| B4. Native RF pool, grouped score, and mask selection | Pending native kernels and NPU parity. The existing pool uses Triton Ascend. | No native switch in this revision. |
+| B5. Restore and gate | Already implemented. The first eligible geometry is checked against the PyTorch implementation. | `vdn_npu_eagle_fused_postprocess: true` (default `false`). |
+
+### B1. Pack backend selection
+
+The supplied reproduction report records 100.6 ms/layer for the previous
+Triton pack and 3.15 ms/layer for the PyTorch pack. These are reference
+measurements. The report's four-stage PyTorch-pack baseline is 4.9 ms/layer.
+The change selects the measured fallback by default and gives both the paged
+and per-window shared-bank routes an explicit A/B control.
+
+Set options under `per_role.minimax_h3.dit` in `--diffusion-attention-config`.
+For example, this configuration selects the paged path and the PyTorch pack.
+Use a positive sparsity to exercise all four preprocessing stages.
+
+```yaml
+per_role:
+  minimax_h3.dit:
+    backend: VDNH3_ATTN
+    vdn_npu_provider: eagle_bsa
+    vdn_npu_sparsity: 0.8
+    vdn_npu_eagle_paged: true
+    vdn_npu_eagle_pack_backend: torch
+```
+
+CPU coverage checks provider configuration, grouped paging, tail zeroing
+and the reference pack. An Ascend test compares both pack backends for exact
+Q/K/V equality in both layouts. Ascend compile, device parity and warmed
+768p profiling are pending. The working targets are pack below 2 ms/layer
+and four-stage preprocessing around 3 ms/layer.

@@ -65,6 +65,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         options["vdn_npu_eagle_fused_pool"] = fused_pool
         options["vdn_npu_eagle_fused_postprocess"] = True
         options["vdn_npu_eagle_paged"] = True
+        options["vdn_npu_eagle_pack_backend"] = "triton"
     config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
     spec, _ = config.resolve_with_source("minimax_h3.dit")
     assert spec.backend_kwargs() == options
@@ -90,6 +91,7 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
         eagle_fused_pool=fused_pool,
         eagle_fused_postprocess=fused_pool,
         eagle_paged=fused_pool,
+        eagle_pack_backend="triton" if fused_pool else "torch",
     )
     dense_metadata = AttentionMetadata(extra={"valid_kv_length": 5})
     monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata: metadata)
@@ -125,6 +127,15 @@ def test_vdn_invalid_provider_config(backend, provider, sparsity):
 def test_vdn_invalid_eagle_fused_config(backend, provider, fused_pool, option):
     with pytest.raises(ValueError, match=option):
         AttentionSpec(backend=backend, vdn_npu_provider=provider, **{option: fused_pool})
+
+
+@pytest.mark.parametrize(
+    ("backend", "provider", "pack_backend"),
+    [("FLASH_ATTN", "eagle_bsa", "torch"), ("VDNH3_ATTN", "laser", "torch"), ("VDNH3_ATTN", "eagle_bsa", "auto")],
+)
+def test_vdn_invalid_eagle_pack_backend(backend, provider, pack_backend):
+    with pytest.raises(ValueError, match="vdn_npu_eagle_pack_backend"):
+        AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_eagle_pack_backend=pack_backend)
 
 
 @pytest.mark.parametrize("frames", [6, 21])

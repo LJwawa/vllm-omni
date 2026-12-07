@@ -273,7 +273,11 @@ def test_eagle_pool_npu_matches_reference(kv_head_major):
     if not HAS_TRITON:
         pytest.skip("Triton Ascend is required")
     (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("npu"))
-    q_packed, k_bank, v_bank = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major)
+    packed = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend="triton")
+    reference = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend="torch")
+    for actual, expected_pack in zip(packed, reference, strict=True):
+        assert torch.equal(actual, expected_pack)
+    q_packed, k_bank, v_bank = packed
     kt, vt = (k_bank.transpose(0, 1), v_bank.transpose(0, 1)) if kv_head_major else (k_bank, v_bank)
     torch.testing.assert_close(kt[:128].cpu(), k.cpu()[page], atol=0, rtol=0)
     assert not torch.count_nonzero(vt[130:].cpu())
@@ -301,9 +305,9 @@ def test_eagle_fused_pool_matches_window_mask_and_output(monkeypatch):
     for stage in stages:
         op = getattr(vdnh3_npu, stage)
 
-        def record(*args, stage=stage, op=op):
+        def record(*args, stage=stage, op=op, **kwargs):
             calls.append(stage)
-            return op(*args)
+            return op(*args, **kwargs)
 
         monkeypatch.setattr(vdnh3_npu, stage, record)
     kwargs = dict(provider="eagle_bsa", softmax_scale=0.07, sparsity=0.8)
