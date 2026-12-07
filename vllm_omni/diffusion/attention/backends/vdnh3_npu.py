@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Ascend providers for the VDN window softmax branch."""
 
+import atexit
 import logging
 import math
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -12,12 +14,25 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout, window_plan, windowed_attention
 from vllm_omni.diffusion.attention.ops.rainfusion_hybrid import _pool
+from vllm_omni.diffusion.attention.ops.vdn_eagle_pool import BLOCK_SIZE as _EAGLE_BLOCK_SIZE
+from vllm_omni.diffusion.attention.ops.vdn_eagle_pool import (
+    eagle_pool_npu_supported,
+    plan_eagle_pool,
+    pool_eagle_blocks,
+)
 
 logger = init_logger(__name__)
 _LASER_ALIGNMENT = 256
 _LASER_FULL_LENGTH = 2**31 - 1
 _LASER_MAX_RETRIES = 4
-_EAGLE_BLOCK_SIZE = 128
+
+
+@lru_cache(maxsize=16)
+def _eagle_pool_plan(window: VDNLayout, device: torch.device):
+    return plan_eagle_pool(window_plan(window, torch.device("cpu")), window.used, device)
+
+
+atexit.register(_eagle_pool_plan.cache_clear)
 
 
 def _mindie_ops():
@@ -84,14 +99,14 @@ def _laser_window(query, key, value, window, scale, input_scale):
     return out
 
 
-def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
+def _eagle_mask(query, key, key_rows, start, window, scale, sparsity, pooled=None):
     block = _EAGLE_BLOCK_SIZE
     q_blocks, kv_blocks = math.ceil(query.shape[1] / block), math.ceil(key.shape[1] / block)
     if not sparsity or key_rows is None:
         # Dense query groups include global rows, row anchors and full cover.
         return torch.ones((1, query.shape[2], q_blocks, kv_blocks), dtype=torch.int8, device=query.device)
 
-    q_pool, k_pool = _pool(query, block), _pool(key, block)
+    q_pool, k_pool = pooled if pooled is not None else (_pool(query, block), _pool(key, block))
     scores = (torch.einsum("bqhd,bkhd->bhqk", q_pool, k_pool) * scale).softmax(dim=-1)
     keep = math.ceil(kv_blocks * (1 - sparsity))
     threshold = scores.topk(keep, dim=-1).values[..., -1:]
@@ -117,7 +132,7 @@ def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
     local = (k_first[None, :] < right[:, None]) & (k_last[None, :] >= left[:, None])
     protected_blocks = local | protected_cols[None, :]
     selected |= protected_blocks[None, None]
-    if logger.isEnabledFor(logging.DEBUG):
+    if pooled is None and logger.isEnabledFor(logging.DEBUG):
         logger.debug(
             "VDN Eagle Q rows [%d, %d): protected=%d/%d blocks, actual sparsity=%.3f",
             start,
@@ -129,17 +144,36 @@ def _eagle_mask(query, key, key_rows, start, window, scale, sparsity):
     return selected.to(torch.int8).contiguous()
 
 
-def _eagle_window(query, key, value, window, scale, sparsity):
+def _eagle_window(query, key, value, window, scale, sparsity, fused_pool):
     if not 0 <= sparsity < 1:
         raise ValueError("VDN Eagle requires a sparsity in [0, 1)")
     eagle_attention = _mindie_ops().eagle_block_sparse_attention
     out = torch.zeros_like(query)
     key, value = key[:, : window.used], value[:, : window.used]
-    for start, stop, indices in window_plan(window, query.device):
+    plan = None
+    if (
+        fused_pool
+        and sparsity
+        and not (query.requires_grad or key.requires_grad)
+        and (query.device.type == "cpu" or eagle_pool_npu_supported(query, key))
+    ):
+        plan = _eagle_pool_plan(window, query.device)
+    if plan is not None:
+        bank = pool_eagle_blocks(query[0], key[0], plan.rows, plan.num_query_blocks)
+        key_bank = bank[plan.num_query_blocks :]
+        logger.info_once("VDN Eagle uses layer-wide shared Q/K block pooling")
+    elif fused_pool and sparsity:
+        logger.info_once("VDN Eagle uses per-window pooling for unsupported input or window geometry")
+
+    for index, (start, stop, indices) in enumerate(window_plan(window, query.device)):
         q = query[:, start:stop]
         k = key if indices is None else key.index_select(1, indices)
         v = value if indices is None else value.index_select(1, indices)
-        mask = _eagle_mask(q, k, indices, start, window, scale, sparsity)
+        pooled = None
+        if plan is not None and indices is not None:
+            query_blocks, key_pages = plan.windows[index]
+            pooled = (bank[query_blocks].unsqueeze(0), key_bank.index_select(0, key_pages).unsqueeze(0))
+        mask = _eagle_mask(q, k, indices, start, window, scale, sparsity, pooled)
         result, _ = eagle_attention(
             q[0].contiguous(),
             k[0].contiguous(),
@@ -167,6 +201,7 @@ def vdn_window_attention_npu(
     softmax_scale: float,
     laser_input_scale: float = 1.0,
     sparsity: float = 0.0,
+    eagle_fused_pool: bool = False,
 ) -> torch.Tensor:
     """Apply the VDN window to one packed BSND request."""
     if (
@@ -192,5 +227,5 @@ def vdn_window_attention_npu(
     if provider == "laser":
         return _laser_window(query, key, value, window, softmax_scale, laser_input_scale)
     if provider == "eagle_bsa":
-        return _eagle_window(query, key, value, window, softmax_scale, sparsity)
+        return _eagle_window(query, key, value, window, softmax_scale, sparsity, eagle_fused_pool)
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")

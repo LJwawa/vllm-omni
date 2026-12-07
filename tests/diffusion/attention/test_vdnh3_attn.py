@@ -52,14 +52,17 @@ def test_vdn_backend_is_registered():
 
 
 @pytest.mark.parametrize(
-    ("provider", "sparsity"), [("flash_attn", None), ("laser", None), ("eagle_bsa", None), ("eagle_bsa", 0.8)]
+    ("provider", "sparsity", "fused_pool"),
+    [("flash_attn", None, False), ("laser", None, False), ("eagle_bsa", None, False), ("eagle_bsa", 0.8, True)],
 )
-def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity):
+def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity, fused_pool):
     from vllm_omni.diffusion.attention.backends import vdnh3_attn, vdnh3_npu
 
     options = {"vdn_npu_provider": provider}
     if sparsity is not None:
         options["vdn_npu_sparsity"] = sparsity
+    if fused_pool:
+        options["vdn_npu_eagle_fused_pool"] = fused_pool
     config = AttentionConfig(per_role={"minimax_h3": {"dit": {"backend": "VDNH3_ATTN", **options}}})
     spec, _ = config.resolve_with_source("minimax_h3.dit")
     assert spec.backend_kwargs() == options
@@ -75,7 +78,13 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
     assert impl.forward_npu(q, q, q, metadata) is q
     args, kw = calls.pop()
     assert args[3] is window
-    assert kw == dict(provider=provider, softmax_scale=0.125, laser_input_scale=8.0, sparsity=sparsity or 0.0)
+    assert kw == dict(
+        provider=provider,
+        softmax_scale=0.125,
+        laser_input_scale=8.0,
+        sparsity=sparsity or 0.0,
+        eagle_fused_pool=fused_pool,
+    )
     dense_metadata = AttentionMetadata(extra={"valid_kv_length": 5})
     monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata: metadata)
     assert impl.forward_npu(q, q, q, dense_metadata) is dense_metadata
@@ -98,6 +107,15 @@ def test_vdn_provider_config_and_window_dispatch(monkeypatch, provider, sparsity
 def test_vdn_invalid_provider_config(backend, provider, sparsity):
     with pytest.raises(ValueError, match="vdn_npu"):
         AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_sparsity=sparsity)
+
+
+@pytest.mark.parametrize(
+    ("backend", "provider", "fused_pool"),
+    [("FLASH_ATTN", "eagle_bsa", True), ("VDNH3_ATTN", "laser", True), ("VDNH3_ATTN", "eagle_bsa", "true")],
+)
+def test_vdn_invalid_eagle_fused_pool_config(backend, provider, fused_pool):
+    with pytest.raises(ValueError, match="vdn_npu_eagle_fused_pool"):
+        AttentionSpec(backend=backend, vdn_npu_provider=provider, vdn_npu_eagle_fused_pool=fused_pool)
 
 
 @pytest.mark.parametrize("frames", [6, 21])
