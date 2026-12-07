@@ -37,6 +37,7 @@ per_role:
     vdn_npu_provider: eagle_bsa
     vdn_npu_sparsity: 0.8
     vdn_npu_eagle_paged: true
+    vdn_npu_eagle_require_paged: true
     vdn_npu_eagle_pack_backend: torch
 ```
 
@@ -147,6 +148,37 @@ operators do not have counters in this revision.
 
 ## F5. Single-layer profiling gate
 
+### Reference layer from `eaglebsa`
+
+The reference is the rank-0 device export `kernel_details.csv`, tasks
+42849–42912. The companion `operator_details.csv` identifies the Python
+entry as `mindiesd::eagle_block_sparse_attention_paged`.
+
+| Stage | Reference task and dispatch |
+| --- | --- |
+| Dense windows | 42871 and 42874, one FlashAttention call per dense window |
+| Pack | 42877, `_pack_allheads` |
+| Pool | 42878, `H3RFPoolBlocks` |
+| Grouped score | 42879, `H3RFGroupedScore` |
+| Mask selection | 42880, `H3RFSelectMask` |
+| Sparse attention | 42881, one paged Eagle call for 19 sparse jobs |
+
+The selected layer has 52,282 source rows, 51,472 packed query rows, and
+1,359 physical KV pages of 128 tokens. The mask is
+`[19, 7, 134, 409]`. Use this geometry for like-for-like comparisons
+when the original inputs are available. The separate 768p A/B check below
+uses the same input across its own variants.
+
+Run with `vdn_npu_eagle_require_paged: true` and
+`H3_OPT_ENGAGEMENT=1` to verify the paged call first. A successful paged
+pass has `paged_fallback=0` and `per_window_bsa=0`. Check for one paged
+call and one invocation of each of the four stages per eligible layer
+and step. The native score and select dispatches in the reference define
+the outstanding device-kernel target. Compare masks before changing the
+pack or grouped-score defaults.
+
+### 768p Ref2VA A/B
+
 The A2 test reconstructs the 768p Ref2VA window and uses the same seeded
 BF16 Q/K/V, page table, and sparsity of 0.8 across the pack configurations.
 It checks the packed tensor storage bits and the final mask before timing.
@@ -176,7 +208,7 @@ Any new G3-specific switch belongs with its implementation.
 
 | Item | Current state and next dependency | Feature switch |
 | --- | --- | --- |
-| A1. Megakernel | The Ascend route uses the FLA frontend. The integrated G3 megakernel needs a compatible kernel and a layer-level parity run. | No G3 megakernel switch. |
+| A1. Megakernel | The Ascend route calls the FLA frontend, which can select the fused pipeline. The reviewed payload requires 405 tokens per frame and 64–96 active frames. The current 768p case uses 1,008 tokens per frame and 35 active frames. | FLA dispatches by geometry and payload. |
 | A2. Scan | FLA scan and scan segments appear in the existing VDN route. The stage-specific fusion and 768p comparison remain pending. | No separate G3 scan switch. |
 | A3. Bridge | The existing recurrence produces the outside-window state. The G3 bridge contract and fusion remain pending. | No separate G3 bridge switch. |
 | A4. Newton fusion | The report targets fewer standalone update and diagonal launches. The fused recurrence needs comparison with the existing FLA update. | No G3 Newton switch. |
@@ -197,7 +229,7 @@ Any new G3-specific switch belongs with its implementation.
 | C5. QKV auxiliary overlap | Pending a stream and lifetime contract for the VDN QKV exchange. | No VDN switch. |
 | C6. Reverse overlap | Pending the reverse path and multi-rank timing. | No VDN switch. |
 | D1. Quantized BMM and SwiGLU | Base H3 has an FC1/SwiGLU route. The VDN Ascend route needs a compatible quantized operator and checkpoint validation. | No VDN switch. |
-| D2. Split norm, RoPE and concat | H3 has a fused split/norm/RoPE path. The G3-specific Ascend provider integration remains pending. | No G3-specific switch. |
+| D2. Split norm, RoPE and concat | H3 already calls MindIE-SD split/norm/RoPE/concat on Ascend when available. The reference's QKV exchange layout remains part of C1/C4. | Selected by backend availability. |
 | D3. Modulation | Indexed modulation is in the model. The G3 kernel and its VDN parity remain pending. | No G3-specific switch. |
 | D4. Weight NZ | The Ascend VDN serving contract currently requires BF16. The proposed quantized NZ layout needs a compatible checkpoint and D1. | No G3-specific switch. |
 | D5. Linear epilogue | The VDN-specific epilogue needs the intended linear output and communication layout. | No G3-specific switch. |
