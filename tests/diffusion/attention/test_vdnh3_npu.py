@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import os
+from statistics import median
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -321,6 +323,65 @@ def test_eagle_pool_npu_matches_reference(kv_head_major, backend):
     for _ in range(2):
         actual = torch.cat(eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major))
         torch.testing.assert_close(actual, first, atol=0, rtol=0)
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_profile_eagle_preprocessing_on_ref2va_geometry():
+    if os.getenv("VLLM_TEST_VDN_G3_PROFILE") != "1":
+        pytest.skip("Set VLLM_TEST_VDN_G3_PROFILE=1 to run the 768p shape A/B")
+    from vllm.triton_utils import HAS_TRITON
+
+    pytest.importorskip("torch_npu")
+    if not HAS_TRITON:
+        pytest.skip("Triton Ascend is required")
+    device = torch.device("npu")
+    window = VDNLayout(82747, 6913, 45451, 37, 24, 42, 5, 1, "both")
+    plan = vdnh3_npu._eagle_preprocess_plan(window, device, paged=True)
+    assert plan is not None and plan.k_page_runs is not None and plan.q_span is not None
+    torch.manual_seed(11)
+    q, k, v = (torch.randn((window.used, 7, 128), dtype=torch.bfloat16, device=device) for _ in range(3))
+
+    def pack(backend, q_view):
+        return vdnh3_npu._pack_eagle_plan(q, k, v, plan, backend, q_view, kv_head_major=True)
+
+    def mask(q_packed, k_bank, _v_bank):
+        return vdnh3_npu._eagle_preprocess_masks(q_packed, k_bank, plan, 128**-0.5, 0.8, False, kv_head_major=True)
+
+    reference = pack("torch", False)
+    reference_mask = mask(*reference)
+    for backend, q_view in [
+        ("torch", False),
+        ("torch", True),
+        ("triton", False),
+        ("triton_page", False),
+        ("triton_page", True),
+    ]:
+        result = pack(backend, q_view)
+        for actual, expected in zip(result, reference, strict=True):
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(mask(*result), reference_mask)
+        del result
+        for _ in range(3):
+            mask(*pack(backend, q_view))
+        torch.npu.synchronize()
+
+        events = []
+        for _ in range(10):
+            start, packed_at, finished = (torch.npu.Event(enable_timing=True) for _ in range(3))
+            start.record()
+            result = pack(backend, q_view)
+            packed_at.record()
+            mask(*result)
+            finished.record()
+            events.append((start, packed_at, finished))
+            del result
+        torch.npu.synchronize()
+        pack_times = sorted(start.elapsed_time(packed_at) for start, packed_at, _ in events)
+        total_times = sorted(start.elapsed_time(finished) for start, _, finished in events)
+        print(
+            f"{backend=} {q_view=} pack p50={median(pack_times):.3f} ms p95={pack_times[-1]:.3f} ms "
+            f"preprocess p50={median(total_times):.3f} ms p95={total_times[-1]:.3f} ms"
+        )
 
 
 @pytest.mark.cpu

@@ -108,3 +108,24 @@ Set fused postprocessing to measure 400 fused restores as well.
 `sparsity: 0.0` bypasses pool, score and select. CPU tests verify the
 counters on exact and sparse routes. Step-mode batching and non-Eagle G3
 operators do not have counters in this revision.
+
+## F5. Single-layer profiling gate
+
+The A2 test reconstructs the 768p Ref2VA window and uses the same seeded
+BF16 Q/K/V, page table, and sparsity of 0.8 across five pack configurations.
+It checks the packed tensor storage bits and the final mask before timing.
+On the target Ascend worker, run the opt-in test from the repository root.
+
+```bash
+VLLM_TEST_VDN_G3_PROFILE=1 python -m pytest -s -q \
+  tests/diffusion/attention/test_vdnh3_npu.py \
+  -k profile_eagle_preprocessing_on_ref2va_geometry
+```
+
+The result reports warmed NPU event P50 and nearest-rank P95 for pack and
+the complete four-stage window. For an end-to-end pass, record the rank 0
+device trace with mask stats off and strict paging on. Match the paged
+consumer count against the engagement log and use the device timeline to
+attribute pool, score and select. The synthetic test excludes the consumer,
+dense windows, output restoration and first-use planning or compilation.
+Hardware results for the new pack are pending.
