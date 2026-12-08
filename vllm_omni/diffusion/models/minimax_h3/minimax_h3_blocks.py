@@ -362,6 +362,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         vdn_softmax_gate: torch.Tensor | None = None,
+        already_redistributed: bool = False,
     ) -> torch.Tensor:
         """Run packed attention as a small eager island.
 
@@ -482,6 +483,10 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
+        if already_redistributed:
+            return self.attention._run_local_attention(
+                q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), metadata
+            ).squeeze(0)
         return self.attention(
             q.unsqueeze(0),
             k.unsqueeze(0),
@@ -536,6 +541,7 @@ class MiniMaxH3Attention(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        vdn_sp_rope: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -549,6 +555,21 @@ class MiniMaxH3Attention(nn.Module):
         all-to-all restores the row shard before the output projection.
         """
         total = x.shape[0]
+        if vdn_sp_rope is not None:
+            from .vdn_sp import run_vdn_ulysses
+
+            assert self.vdn is not None and vdn_window is not None and packed_total is not None
+            return run_vdn_ulysses(
+                self,
+                x,
+                vdn_sp_rope,
+                vdn_window,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total,
+                num_requests=num_requests,
+                video_layout=video_layout,
+            )
         if reference_kv_compact:
             if reference_kv_state is None or reference_kv_layer_index is None:
                 raise RuntimeError("compacted reference KV requires state and layer index")
@@ -856,6 +877,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         reference_kv_compact: bool = False,
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
+        vdn_sp_rope: torch.Tensor | None = None,
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
@@ -911,6 +933,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            vdn_sp_rope=vdn_sp_rope,
         )
         x, h = indexed_gate_rms_norm_scale_shift(
             residual,

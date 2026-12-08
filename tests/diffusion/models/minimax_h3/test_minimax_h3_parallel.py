@@ -11,6 +11,17 @@ import torch.nn as nn
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+def test_vdn_usp8_frame_means_cover_two_shard_boundaries():
+    from vllm_omni.diffusion.models.minimax_h3.vdn_sp import _local_frame_sums
+
+    hidden = torch.arange(64 * 3).reshape(64, 3).bfloat16()
+    video = slice(5, 56)
+    shards = hidden.split(8)
+    reduced = sum(_local_frame_sums(shard, rank * 8, video, 17) for rank, shard in enumerate(shards))
+    expected = hidden[video].unflatten(0, (3, 17)).sum(1, dtype=torch.float32)
+    torch.testing.assert_close(reduced, expected, atol=0, rtol=0)
+
+
 def test_grouped_qkv_checkpoint_reorder():
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
         _reorder_grouped_qkv_to_qkv,

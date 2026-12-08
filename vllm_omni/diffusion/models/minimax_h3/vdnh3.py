@@ -56,7 +56,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-from .fasth3 import _resolve_dit_attention_backend, _resolve_native_target
+from .fasth3 import _resolve_dit_attention_backend, _resolve_dit_attention_spec, _resolve_native_target
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -302,17 +302,45 @@ class VDNCheckpoint:
                 f"frame window and run the hybrid weights as dense attention (got {backend or 'default'})"
             )
         parallel = od_config.parallel_config
-        if any(
-            int(getattr(parallel, key, 1) or 1) != 1 for key in ("ulysses_degree", "ring_degree", "allgather_degree")
+        ulysses = int(getattr(parallel, "ulysses_degree", 1) or 1)
+        ring = int(getattr(parallel, "ring_degree", 1) or 1)
+        allgather = int(getattr(parallel, "allgather_degree", 1) or 1)
+        tp = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+        if (
+            ring != 1
+            or allgather != 1
+            or (ulysses != 1 and (ulysses != 8 or tp != 1 or not current_omni_platform.is_npu()))
         ):
-            raise ValueError("VDN-H3 does not support sequence parallelism; use --tensor-parallel-size")
+            raise ValueError("VDN-H3 sequence parallelism requires Ascend USP8, Ring1, AllGather1 and TP1")
         offload = resolve_offload(od_config)
         if offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE):
             # Its host-weight plan installs the DiT without load_weights(), where the fusion lives.
             raise ValueError("VDN-H3 is fused while the weights stream in; use a non-distributed offload mode")
         if getattr(od_config, "kv_isolate", False) or getattr(od_config, "kv_offload_config", None) is not None:
             raise ValueError("VDN-H3 needs all reference rows; reference-KV isolation and offload are unsupported")
-        if partition == "ref2va" or current_omni_platform.is_npu():
+        if ulysses == 8:
+            from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+            if getattr(parallel, "ulysses_mode", "strict") != "strict":
+                raise ValueError("VDN USP8 requires strict Ulysses")
+            if getattr(parallel, "use_hsdp", False):
+                raise ValueError("VDN USP8 uses rank-local offload and requires HSDP to be disabled")
+            quant = getattr(od_config, "quantization_config", None)
+            if (
+                not isinstance(quant, DiffusionInt8Config)
+                or quant.is_checkpoint_int8_serialized
+                or quant.split_wide_npu is not True
+                or getattr(od_config, "dtype", _BF16) != _BF16
+            ):
+                raise ValueError("VDN USP8 requires BF16 activations and online INT8 with split_wide_npu=true")
+            if offload.strategy is not OffloadStrategy.LAYER_WISE or not offload.offloads(DIT_COMPONENT):
+                raise ValueError("VDN USP8 requires rank-local DiT layerwise offload")
+            attention = _resolve_dit_attention_spec(od_config)
+            if attention is None or attention.vdn_npu_provider != "eagle_bsa" or not attention.vdn_npu_eagle_paged:
+                raise ValueError("VDN USP8 requires paged Eagle BSA in the MiniMax-H3 DiT attention spec")
+            if getattr(od_config, "step_execution", False):
+                raise ValueError("VDN USP8 requires full-request denoising")
+        elif partition == "ref2va" or current_omni_platform.is_npu():
             if getattr(od_config, "dtype", _BF16) != _BF16 or getattr(od_config, "quantization_config", None):
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA requires BF16 weights")
             if offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT):
@@ -320,6 +348,19 @@ class VDNCheckpoint:
             if getattr(od_config, "step_execution", False) and getattr(od_config, "max_num_seqs", 1) != 1:
                 raise ValueError("VDN-H3 on Ascend or native Ref2VA supports single-request step execution only")
         self.supported_tasks = _PARTITION_TASKS[partition]
+
+    @staticmethod
+    def validate_usp8_weights(transformer: MiniMaxH3DiTModel) -> None:
+        """Check that the canonical loader produced host-backed W8A8 blocks."""
+        for i, block in enumerate(transformer.blocks):
+            for path in ("adaln_proj.linear", "attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"):
+                projection = block.get_submodule(path)
+                scale = getattr(projection, "weight_scale", None)
+                if projection.weight.dtype != torch.int8 or scale is None:
+                    raise RuntimeError(f"VDN USP8 requires loaded W8A8 weights and scale for blocks.{i}.{path}")
+                if projection.weight.device.type != "cpu" or scale.device.type != "cpu":
+                    raise RuntimeError(f"VDN USP8 needs blocks.{i}.{path} returned to host after online quantization")
+        logger.info("VDN USP8 loaded %d fused blocks with host-backed W8A8 weights", len(transformer.blocks))
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
         if task not in self.supported_tasks:
@@ -512,6 +553,14 @@ def _load_npu_vdn_frontend():
     return vdn_forward_from_features
 
 
+@dataclass(frozen=True)
+class VDNRedistributedLinearInput:
+    beta: torch.Tensor
+    output_gate: torch.Tensor
+    frame_mean: torch.Tensor
+    head_start: int
+
+
 class VDNLinearBranch(nn.Module):
     """OpenVDN's BidirectionalLinearBranch on this rank's heads."""
 
@@ -567,7 +616,14 @@ class VDNLinearBranch(nn.Module):
         return state.to(k.dtype)
 
     def forward(
-        self, x: torch.Tensor, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, window: VDNLayout
+        self,
+        x: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        window: VDNLayout,
+        *,
+        redistributed: VDNRedistributedLinearInput | None = None,
     ) -> tuple[slice, torch.Tensor] | None:
         """Readout of the video rows the branch covers: ``(rows, [rows, heads*d])``.
 
@@ -587,7 +643,12 @@ class VDNLinearBranch(nn.Module):
         grid = (frames, window.frame_height, window.frame_width)
         heads, head_dim = q.shape[1], q.shape[2]
 
-        beta = torch.sigmoid(self.beta_proj(x)[0])
+        if redistributed is not None and self._npu_frontend is None:
+            raise RuntimeError("VDN USP8 requires the Ascend linear frontend")
+        beta = torch.sigmoid(self.beta_proj(x)[0]) if redistributed is None else redistributed.beta
+        head_start = 0 if redistributed is None else redistributed.head_start
+        head_slice = slice(head_start, head_start + heads)
+        channel_slice = slice(head_start * head_dim, (head_start + heads) * head_dim)
         text = None
         if self.config.enable_text_state and window.text_len:
             text = (k[: window.text_len], v[: window.text_len], beta[: window.text_len])
@@ -596,7 +657,11 @@ class VDNLinearBranch(nn.Module):
             return tokens.view(frames, per_frame, heads, -1).transpose(1, 2).contiguous()
 
         video_beta = beta[rows].view(frames, per_frame, heads).transpose(1, 2)
-        frame_mean = x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
+        frame_mean = (
+            x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
+            if redistributed is None
+            else redistributed.frame_mean
+        )
         if self._npu_frontend is not None:
             # The Ascend frontend takes raw projections in token-major storage, with
             # [frame, head, token, channel] views, and inclusive post-anchor bounds.
@@ -606,8 +671,8 @@ class VDNLinearBranch(nn.Module):
             short_conv = (
                 {
                     proj: (
-                        getattr(self.short_conv, f"{proj}_sp").weight,
-                        getattr(self.short_conv, f"{proj}_tm").weight.squeeze(1),
+                        getattr(self.short_conv, f"{proj}_sp").weight[channel_slice],
+                        getattr(self.short_conv, f"{proj}_tm").weight[channel_slice].squeeze(1),
                     )
                     for proj in self.short_conv.targets
                 }
@@ -624,9 +689,9 @@ class VDNLinearBranch(nn.Module):
                 torch.tensor(clipped, dtype=torch.int64, device="cpu"),
                 frame_mean=frame_mean,
                 down_weight=self.alpha.down.weight,
-                up_weight=self.alpha.up.weight,
-                dt_bias=self.alpha.dt_bias,
-                a_log=self.alpha.A_log,
+                up_weight=self.alpha.up.weight[channel_slice],
+                dt_bias=self.alpha.dt_bias[channel_slice],
+                a_log=self.alpha.A_log[head_slice],
                 text_k=text_k,
                 text_v=text_v,
                 text_beta=text_beta,
@@ -645,7 +710,8 @@ class VDNLinearBranch(nn.Module):
             readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)
         readout = readout.float()
         readout = readout * torch.rsqrt(readout.pow(2).mean(-1, keepdim=True) + 1e-6) * self.norm.weight.float()
-        gate = self.output_gate(x[rows]).float().view(frames, per_frame, heads, head_dim)
+        gate = self.output_gate(x[rows]) if redistributed is None else redistributed.output_gate
+        gate = gate.float().view(frames, per_frame, heads, head_dim)
         out = (readout.transpose(1, 2) * gate).to(q.dtype)
         return rows, out.reshape(frames * per_frame, heads * head_dim)
 

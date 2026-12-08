@@ -1804,6 +1804,14 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb)
 
+        vdn_sp_rope = None
+        if vdn_window is not None and self.parallel_config.ulysses_degree == 8:
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            if hidden.size(0) * 8 != seq_len or block_rope.size(0) != hidden.size(0):
+                raise ValueError("VDN USP8 requires eight equal sequence and RoPE shards")
+            vdn_sp_rope = get_sp_group().all_gather(block_rope.contiguous(), dim=0)
+
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
@@ -1823,6 +1831,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_kv_compact=compact_reference,
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
+                vdn_sp_rope=vdn_sp_rope,
                 **handover,
                 **({"defer_gate": True} if defer_gate else {}),
             )

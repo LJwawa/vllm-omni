@@ -1758,6 +1758,8 @@ class MiniMaxH3Pipeline(
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
         if self._vdn is not None:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
+            if self.parallel_config.ulysses_degree == 8:
+                self._vdn.validate_usp8_weights(self.transformer)
         if self._fasth3 is not None:
             # load_weights only warns on a parameter the model does not have, so
             # close the adapter against what the DiT actually consumed.
