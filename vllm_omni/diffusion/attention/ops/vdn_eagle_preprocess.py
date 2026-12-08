@@ -43,6 +43,7 @@ class EaglePreprocessPlan:
     q_span: slice | None
     k_page_runs: torch.Tensor | None
     score_key_pages: torch.Tensor
+    full_groups: list[int]
 
 
 def _describe_eagle_page_runs(pages: Sequence[tuple[int, ...]]) -> list[tuple[int, int, int, int]] | None:
@@ -67,56 +68,73 @@ def plan_eagle_preprocess(
     protected_blocks: Callable[[torch.Tensor, int, int], torch.Tensor],
     *,
     paged: bool = False,
+    full_jobs: set[int] | None = None,
 ) -> EaglePreprocessPlan | None:
     """Group compatible jobs and intern ordered key pages using only CPU geometry."""
     if not 0 < used < 2**31:
         return None
-    buckets: dict[tuple[int, int], list[tuple[int, int, int, torch.Tensor]]] = {}
+    buckets: dict[tuple[bool, int, int], list[tuple[int, int, int, torch.Tensor]]] = {}
+    validated_keys: set[int] = set()
     indexed_rows = jobs = qmax = kmax = 0
     for index, (start, stop, keys) in enumerate(windows):
         if keys is None:
             continue
-        if (
-            not 0 <= start < stop <= used
-            or keys.device.type != "cpu"
-            or keys.dtype not in (torch.int32, torch.int64)
-            or keys.ndim != 1
-            or not keys.numel()
-            or int(keys.min()) < 0
-            or int(keys.max()) >= used
-        ):
+        if not 0 <= start < stop <= used:
             raise ValueError("Invalid query or key rows in the CPU VDN window plan")
+        if id(keys) not in validated_keys:
+            if (
+                keys.device.type != "cpu"
+                or keys.dtype not in (torch.int32, torch.int64)
+                or keys.ndim != 1
+                or not keys.numel()
+                or int(keys.min()) < 0
+                or int(keys.max()) >= used
+            ):
+                raise ValueError("Invalid query or key rows in the CPU VDN window plan")
+            validated_keys.add(id(keys))
+            indexed_rows += keys.numel()
         qb, kb = math.ceil((stop - start) / BLOCK_SIZE), math.ceil(keys.numel() / BLOCK_SIZE)
-        buckets.setdefault((qb, kb), []).append((index, start, stop, keys))
-        indexed_rows += stop - start + keys.numel()
+        full = full_jobs is not None and index in full_jobs
+        buckets.setdefault((full, qb, kb), []).append((index, start, stop, keys))
+        indexed_rows += stop - start
         jobs += 1
         qmax, kmax = max(qmax, qb), max(kmax, kb)
     if not jobs or indexed_rows > _MAX_INDEXED_ROWS or jobs * qmax * kmax > _MAX_MASK_CELLS:
         return None
 
     pages: dict[tuple[int, ...], int] = {}
+    page_ids_by_keys: dict[int, list[int]] = {}
     q_records, q_index, groups, window_data = [], [], [], []
     score_key_pages = []
+    full_groups = []
     block_table = torch.zeros((jobs, kmax), dtype=torch.int32)
     protection = torch.zeros((jobs, qmax, kmax), dtype=torch.bool)
     job_start = score_elements = 0
-    for (qb, kb), entries in buckets.items():
-        groups.extend((job_start, len(entries), qb, kb, len(q_records), score_elements))
-        score_elements += len(entries) * qb * kb
+    for (full, qb, kb), entries in buckets.items():
+        if full:
+            full_groups.extend((job_start, len(entries), qb, kb))
+        else:
+            groups.extend((job_start, len(entries), qb, kb, len(q_records), score_elements))
+            score_elements += len(entries) * qb * kb
         for index, start, stop, keys in entries:
             query_start = len(q_index)
             q_index.extend(range(start, stop))
-            for offset in range(query_start, len(q_index), BLOCK_SIZE):
-                q_records.append((offset, min(len(q_index) - offset, BLOCK_SIZE)))
-            page_ids = []
-            for block in keys.split(BLOCK_SIZE):
-                rows = tuple(block.tolist())
-                page_ids.append(pages.setdefault(rows, len(pages)))
+            if not full:
+                for offset in range(query_start, len(q_index), BLOCK_SIZE):
+                    q_records.append((offset, min(len(q_index) - offset, BLOCK_SIZE)))
+            page_ids = page_ids_by_keys.get(id(keys))
+            if page_ids is None:
+                page_ids = []
+                for block in keys.split(BLOCK_SIZE):
+                    rows = tuple(block.tolist())
+                    page_ids.append(pages.setdefault(rows, len(pages)))
+                page_ids_by_keys[id(keys)] = page_ids
             if len(q_records) + len(pages) > _MAX_BLOCKS:
                 return None
             block_table[job_start, :kb] = torch.tensor(page_ids, dtype=torch.int32)
-            score_key_pages.extend(page_ids)
-            protection[job_start, :qb, :kb] = protected_blocks(keys, start, stop)
+            if not full:
+                score_key_pages.extend(page_ids)
+                protection[job_start, :qb, :kb] = protected_blocks(keys, start, stop)
             window_data.append((index, job_start, slice(query_start, len(q_index)), keys.numel(), qb, kb))
             job_start += 1
 
@@ -137,7 +155,7 @@ def plan_eagle_preprocess(
     return EaglePreprocessPlan(
         torch.tensor(q_index, dtype=torch.int32, device=device),
         torch.tensor(k_index, dtype=torch.int32, device=device),
-        torch.tensor(q_records, dtype=torch.int32, device=device),
+        torch.tensor(q_records, dtype=torch.int32, device=device).reshape(-1, 2),
         torch.tensor(k_records, dtype=torch.int32, device=device),
         groups,
         block_table.to(device),
@@ -149,6 +167,7 @@ def plan_eagle_preprocess(
         q_span,
         torch.tensor(page_runs, dtype=torch.int32, device=device) if page_runs is not None else None,
         torch.tensor(score_key_pages, dtype=torch.int32, device=device),
+        full_groups,
     )
 
 
@@ -536,7 +555,7 @@ def _score_shape(
     "vllm_omni::eagle_select_mask",
     mutates_args=(),
     schema="(Tensor scores, Tensor protection, SymInt[] groups, SymInt heads, float sparsity, "
-    "bool return_counts=True) -> (Tensor, Tensor?)",
+    "bool return_counts=True, SymInt[]? full_groups=None) -> (Tensor, Tensor?)",
 )
 def eagle_select_mask(
     scores: torch.Tensor,
@@ -545,9 +564,13 @@ def eagle_select_mask(
     heads: int,
     sparsity: float,
     return_counts: bool = True,
+    full_groups: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Retain threshold ties, OR in structural protection and clear padded cells."""
     mask = torch.zeros((protection.size(0), heads, *protection.shape[1:]), dtype=torch.int8, device=scores.device)
+    if full_groups:
+        for job, count, qb, kb in zip(*(iter(full_groups),) * 4, strict=True):
+            mask[job : job + count, :, :qb, :kb] = 1
     for job, count, qb, kb, _, offset in _score_groups(groups):
         probs = scores.narrow(0, offset * heads, count * heads * qb * kb).view(count, heads, qb, kb).softmax(dim=-1)
         keep = math.ceil(kb * (1 - sparsity))
@@ -565,6 +588,7 @@ def _mask_shapes(
     heads: int,
     sparsity: float,
     return_counts: bool = True,
+    full_groups: list[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     jobs, qb, kb = protection.shape
     mask = scores.new_empty((jobs, heads, qb, kb), dtype=torch.int8)

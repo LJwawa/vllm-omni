@@ -108,7 +108,8 @@ The default is `false`.
 Set `vdn_npu_eagle_paged: true` to pass all sparse windows in one call to
 `eagle_block_sparse_attention_paged`. Each pack backend produces
 head-contiguous NPSD storage. The paged kernel receives the INT32 page table
-and true per-window lengths. Dense prefix and anchor windows use FlashAttention.
+and true per-window lengths. Global query rows join the paged call with
+all valid keys enabled. Dense anchor frames use FlashAttention.
 `vdn_npu_sparsity: 0.0` keeps every legal block for numerical validation.
 The experimental `vdn_npu_eagle_pack_backend: triton_page` uses a page
 kernel for layouts with up to two contiguous source runs per KV page

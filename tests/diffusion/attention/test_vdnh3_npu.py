@@ -358,7 +358,8 @@ def test_profile_eagle_preprocessing_on_ref2va_geometry():
     device = torch.device("npu")
     window = VDNLayout(82747, 6913, 45451, 37, 24, 42, 5, 1, "both")
     plan = vdnh3_npu._eagle_preprocess_plan(window, device, paged=True)
-    assert plan is not None and plan.k_page_runs is not None and plan.q_span is not None
+    assert plan is not None and plan.k_page_runs is not None
+    assert plan.q_index.numel() == window.used - 2 * window.tokens_per_frame
     torch.manual_seed(11)
     q, k, v = (torch.randn((window.used, 7, 128), dtype=torch.bfloat16, device=device) for _ in range(3))
 
@@ -596,11 +597,19 @@ def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch,
         "paged_fallback": 0,
     }
     assert paged.call_count == 1 and flash.call_count == 2 and eager.call_count == 0
+    assert [call.args[0].shape[1] for call in flash.call_args_list] == [window.tokens_per_frame] * 2
     kwargs = paged.call_args.kwargs
     assert kwargs["block_table"] is plan.block_table
     assert kwargs["key"].shape == (7, plan.k_index.numel(), 128)
     assert sum(kwargs["actual_seq_lengths_kv"]) > kwargs["key"].size(1)
-    for start, stop, keys in window_plan(window, q.device):
+    windows = window_plan(window, q.device, paged=True)
+    for index, (start, stop, keys) in enumerate(windows):
+        if start < window.video_start or start >= window.video_end:
+            job = plan.windows[index]
+            assert kwargs["actual_seq_lengths_kv"][job.mask_index] == window.used
+            global_mask = kwargs["block_sparse_mask"][job.mask_index]
+            assert global_mask[:, : job.query_blocks, : job.key_blocks].all()
+            assert not global_mask[:, job.query_blocks :].any()
         # Dense Flash and masked Eagle can round differently. Sparse rows
         # use the same reference consumer and must match exactly.
         atol = 0.00390625 if keys is None else 0

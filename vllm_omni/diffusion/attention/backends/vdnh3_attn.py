@@ -39,6 +39,7 @@ logger = init_logger(__name__)
 
 VDN_ANCHOR_FRAME_MODES = ("none", "columns", "rows", "both")
 VDN_SOFTMAX_GATE_KEY = "vdn_softmax_gate"
+_PAGED_GLOBAL_QUERY_ROWS = 4096
 
 
 @dataclass(frozen=True)
@@ -122,17 +123,26 @@ def _merge(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 @functools.lru_cache(maxsize=16)
-def window_plan(window: VDNLayout, device: torch.device) -> tuple[tuple[int, int, torch.Tensor | None], ...]:
+def window_plan(
+    window: VDNLayout, device: torch.device, *, paged: bool = False
+) -> tuple[tuple[int, int, torch.Tensor | None], ...]:
     """The window mask as ``(query_start, query_stop, key_rows)`` dense calls.
 
     ``key_rows`` indexes the valid prefix; ``None`` means every valid row. The
     query ranges partition ``[0, used)`` exactly.
     """
-    if window.full_cover:
+    full_cover = window.full_cover
+    if not window.num_frames or (full_cover and not paged):
         return ((0, window.used, None),)
     globals_ = [(0, window.video_start), (window.video_end, window.used)]
-    dense_rows = _merge(globals_ + [window.frame_rows(f) for f in window.dense_row_frames])
+    anchors = [window.frame_rows(f) for f in window.dense_row_frames]
+    dense_rows = anchors if paged else _merge(globals_ + anchors)
     plan: list[tuple[int, int, torch.Tensor | None]] = [(start, stop, None) for start, stop in dense_rows]
+    if paged:
+        full_keys = torch.arange(window.used, dtype=torch.long, device=device)
+        for start, stop in globals_:
+            for origin in range(start, stop, _PAGED_GLOBAL_QUERY_ROWS):
+                plan.append((origin, min(origin + _PAGED_GLOBAL_QUERY_ROWS, stop), full_keys))
 
     # Consecutive frames with the same window share one call (a whole chunk).
     bounds = window.window_bounds()
@@ -149,8 +159,14 @@ def window_plan(window: VDNLayout, device: torch.device) -> tuple[tuple[int, int
         key_frames = set(range(max(lo, 0), min(hi, window.num_frames - 1) + 1))
         key_frames.update(window.dense_column_frames)
         key_ranges = _merge(globals_ + [window.frame_rows(f) for f in key_frames])
-        key_rows = torch.cat([torch.arange(a, b, dtype=torch.long) for a, b in key_ranges]).to(device)
-        plan.append((window.frame_rows(frames[0])[0], window.frame_rows(frames[-1])[1], key_rows))
+        start, stop = window.frame_rows(frames[0])[0], window.frame_rows(frames[-1])[1]
+        if paged and key_ranges == [(0, window.used)]:
+            tile_rows = _PAGED_GLOBAL_QUERY_ROWS if full_cover else stop - start
+            for origin in range(start, stop, tile_rows):
+                plan.append((origin, min(origin + tile_rows, stop), full_keys))
+        else:
+            key_rows = torch.cat([torch.arange(a, b, dtype=torch.long) for a, b in key_ranges]).to(device)
+            plan.append((start, stop, key_rows))
 
     covered = sum(stop - start for start, stop, _ in plan)
     if covered != window.used:

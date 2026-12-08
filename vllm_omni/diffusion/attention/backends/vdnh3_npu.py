@@ -63,12 +63,24 @@ def _record_eagle_engagement(*operations: str) -> None:
 
 @lru_cache(maxsize=16)
 def _eagle_preprocess_plan(window: VDNLayout, device: torch.device, paged: bool = False) -> EaglePreprocessPlan | None:
+    windows = window_plan(window, torch.device("cpu"), paged=paged)
+    full_cover = window.full_cover
+    full_jobs = (
+        {
+            i
+            for i, (start, _, _) in enumerate(windows)
+            if full_cover or start < window.video_start or start >= window.video_end
+        }
+        if paged
+        else None
+    )
     return plan_eagle_preprocess(
-        window_plan(window, torch.device("cpu")),
+        windows,
         window.used,
         device,
         partial(_eagle_protection, window=window),
         paged=paged,
+        full_jobs=full_jobs,
     )
 
 
@@ -77,7 +89,7 @@ atexit.register(_eagle_preprocess_plan.cache_clear)
 
 @lru_cache(maxsize=16)
 def _eagle_restore_plan(window: VDNLayout, device: torch.device, packed_jobs: tuple[int, ...] = ()) -> EagleRestorePlan:
-    windows = window_plan(window, torch.device("cpu"))
+    windows = window_plan(window, torch.device("cpu"), paged=bool(packed_jobs))
     if packed_jobs:
         # Sparse output follows the same grouped job order as the packed Q,
         # while dense output follows the original order of its own spans.
@@ -235,10 +247,13 @@ def _eagle_preprocess_masks(
         q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements, score_key_pages
     )
     heads = q_packed.shape[1]
-    masks, counts = eagle_select_mask(scores, plan.protection, plan.groups, heads, sparsity, return_counts=mask_stats)
+    masks, counts = eagle_select_mask(
+        scores, plan.protection, plan.groups, heads, sparsity, return_counts=mask_stats, full_groups=plan.full_groups
+    )
     if counts is not None:
         kept = counts.sum().item()
-        candidates = plan.score_elements * heads
+        full_cells = sum(count * qb * kb for _, count, qb, kb in zip(*(iter(plan.full_groups),) * 4, strict=True))
+        candidates = (plan.score_elements + full_cells) * heads
         logger.info(
             "VDN Eagle shared mask kept=%d/%d blocks, actual sparsity=%.3f", kept, candidates, 1 - kept / candidates
         )
@@ -314,7 +329,7 @@ def _paged_eagle_window(
         _eagle_preprocess_masks(
             q_packed, k_bank, plan, scale, sparsity, mask_stats, kv_head_major=True, gather_once=score_gather_once
         )
-        if sparsity
+        if sparsity and plan.groups
         else _eagle_paged_full_mask(window, query.device, heads)
     )
     attended, _ = paged_attention(
@@ -334,7 +349,7 @@ def _paged_eagle_window(
     _record_eagle_engagement("paged_bsa")
     dense_outputs = [
         _flash_window_attention(query[:, start:stop], key, value, scale).squeeze(0)
-        for start, stop, indices in window_plan(window, torch.device("cpu"))
+        for start, stop, indices in window_plan(window, torch.device("cpu"), paged=True)
         if indices is None
     ]
     dense = torch.cat(dense_outputs) if dense_outputs else attended[:0]
