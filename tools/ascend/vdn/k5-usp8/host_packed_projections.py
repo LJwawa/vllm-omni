@@ -44,19 +44,24 @@ def copy_spans(block, suffixes):
 
 
 class HostPackedProjectionsLO(UniformLO):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, transpose_ffn1=False, **kwargs):
         super().__init__(*args, **kwargs)
         layout = os.environ["K5_HOST_PACKED_PROJECTIONS"]
         requested = layout.split(",")
         if not layout or len(set(requested)) != len(requested) or set(requested) - PROJECTIONS.keys():
             raise ValueError(f"Invalid K5 host projection list: {layout}")
         self._nz_suffixes = tuple(PROJECTIONS[name] for name in requested)
+        self._transposed_suffix = PROJECTIONS["ffn1"] if transpose_ffn1 else None
+        if transpose_ffn1 and self._transposed_suffix not in self._nz_suffixes:
+            raise ValueError("Eagle W8A8 SwiGLU requires host-packed FFN1 weights")
         self._spans = [copy_spans(block, self._nz_suffixes) for block in self.blocks]
         self._shapes = {}
         for spans in self._spans:
             for _, _, suffix, shape in spans:
-                if suffix is not None and self._shapes.setdefault(suffix, shape) != shape:
-                    raise ValueError(f"K5 projection shape changed between layers: {suffix}")
+                if suffix is not None:
+                    slot_shape = shape[::-1] if suffix == self._transposed_suffix else shape
+                    if self._shapes.setdefault(suffix, slot_shape) != slot_shape:
+                        raise ValueError(f"K5 projection shape changed between layers: {suffix}")
         self._nz_slots = {}
         self._slot_views = {}
 
@@ -66,7 +71,7 @@ class HostPackedProjectionsLO(UniformLO):
             if suffix is not None:
                 with payload[start:end] as region:
                     weight = torch.frombuffer(region, dtype=torch.int8).view(shape)
-                    weight.copy_(pack_int8_weight(weight))
+                    weight.copy_(pack_int8_weight(weight, transpose=suffix == self._transposed_suffix))
 
     def activate(self):
         if self.executor is not None:

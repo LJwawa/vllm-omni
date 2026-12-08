@@ -14,9 +14,13 @@ FFN1 = ".mlp.fc1.w8_weight"
 FRACTAL_NZ = 29
 
 
-def pack_int8_weight(weight):
+def pack_int8_weight(weight, *, transpose=False):
     """Return the physical INT8 FRACTAL_NZ byte order without padding."""
     k, n = weight.shape
+    if transpose:
+        if weight.dtype != torch.int8 or k % 32 or n % 16:
+            raise ValueError(f"Unsupported transposed INT8 NZ shape: {weight.shape}, {weight.dtype}")
+        return weight.view(k // 32, 32, n // 16, 16).permute(0, 2, 3, 1).contiguous().view_as(weight)
     if weight.dtype != torch.int8 or k % 16 or n % 32:
         raise ValueError(f"Unsupported unpadded INT8 NZ shape: {weight.shape}, {weight.dtype}")
     return weight.view(k // 16, 16, n // 32, 32).permute(2, 0, 1, 3).contiguous().view_as(weight)
