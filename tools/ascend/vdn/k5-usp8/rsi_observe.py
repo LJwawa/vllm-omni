@@ -283,7 +283,8 @@ def prepare_dit_inputs(inputs):
     rsi_readout.reset_stats()
     _video_nz = laser_variant == "BATCH" and False
     provider = "P0" if laser_variant == "FUSED" else "TILEQ"
-    select_laser_for_request(provider)
+    if os.environ.get("K5_VDN_NPU_PROVIDER") != "eagle_bsa":
+        select_laser_for_request(provider)
     mode = c.get("midblock_native_prefetch", 0)
     if mode not in (0, 1):
         raise ValueError(f"Invalid K5 joint configuration: {mode}")

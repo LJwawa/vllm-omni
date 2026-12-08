@@ -15,7 +15,7 @@ export ASCEND_CUSTOM_OPP_PATH="$run/vendor/mindiesd/ops/vendors/customize_transf
 export VDN_STRICT_FP32=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_VIDEO_SYNC_TIMEOUT=480
-export MINDIE_SD_FA_TYPE=ascend_laser_attention HCCL_NPU_SOCKET_PORT_RANGE=auto
+export K5_VDN_NPU_PROVIDER=eagle_bsa HCCL_NPU_SOCKET_PORT_RANGE=auto
 export HCCL_OP_EXPANSION_MODE=AIV
 unset HCCL_DETERMINISTIC
 export MASTER_PORT=29685 OMP_NUM_THREADS=8 VDN_SP_SERIAL=0
@@ -29,4 +29,4 @@ exec vllm-omni serve /models/MiniMax-H3 --omni --host 127.0.0.1 --port 19085 \
   --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 8 \
   --enforce-eager --enable-diffusion-pipeline-profiler \
   --lora-path "$run/weights/vdn-minimax-h3/stage-dmd-step-250" \
-  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"laser"}}}'
+  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"eagle_bsa"}}}'
