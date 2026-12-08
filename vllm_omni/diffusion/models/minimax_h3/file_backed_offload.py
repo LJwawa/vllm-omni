@@ -15,9 +15,11 @@ from pathlib import Path
 from traceback import clear_frames
 
 import torch
+
+from frame_reduce_arrivals import enter_layer, mark
 from torch import nn
 
-_CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32}
+_CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8}
 
 
 def bind_parameter(module: nn.Module, name: str, storage: torch.Tensor) -> nn.Parameter:
@@ -218,7 +220,9 @@ class FileBackedBlockOffloader:
 
     def _submit(self, index: int) -> None:
         assert self.executor is not None
+        mark("lo_submit_enter", index=index)
         self.futures[index] = self.executor.submit(self._prefetch, index, self.compute_done[index % self.num_slots])
+        mark("lo_submit_exit", index=index)
 
     def _drain_prefetch(self) -> None:
         pending = list(self.futures.values())
@@ -250,20 +254,26 @@ class FileBackedBlockOffloader:
 
     @contextmanager
     def layer(self, index: int) -> Generator[nn.Module, None, None]:
+        enter_layer(index)
         ready = self.futures.pop(index).result()
+        mark("lo_future_done", index=index)
         stream = torch.accelerator.current_stream(self.device)
         stream.wait_event(ready)
+        mark("lo_weights_visible", device=True, index=index)
         slot = index % self.num_slots
         entries = self.blocks[index]["parameters"]
         for entry in entries:
             self._bind_tensor(entry, self._block_tensor(entry, slot))
         try:
+            mark("lo_bind_done", index=index)
             yield self.layers[index]
         finally:
+            mark("block_compute_end", device=True, index=index, sched=True)
             done = torch.Event(device=self.device)
             done.record(stream)
             self.compute_done[slot] = done
             self._restore_offloaded_tensors(entries)
+            mark("lo_restore_done", index=index)
         if index + self.num_slots < len(self.blocks):
             self._submit(index + self.num_slots)
 

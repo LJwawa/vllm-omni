@@ -40,6 +40,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import regex as re
+import os
+
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
@@ -318,7 +320,7 @@ class VDNCheckpoint:
             raise ValueError("VDN-H3 is fused while the weights stream in; use a non-distributed offload mode")
         if getattr(od_config, "kv_isolate", False) or getattr(od_config, "kv_offload_config", None) is not None:
             raise ValueError("VDN-H3 needs all reference rows; reference-KV isolation and offload are unsupported")
-        if ulysses == 8:
+        if ulysses == 8 and not (os.getenv("K5_LO_POLICY") == "uniform"):
             from vllm_omni.quantization.int8_config import DiffusionInt8Config
 
             if getattr(parallel, "ulysses_mode", "strict") != "strict":
@@ -651,11 +653,17 @@ class VDNLinearBranch(nn.Module):
         channel_slice = slice(head_start * head_dim, (head_start + heads) * head_dim)
         text = None
         if self.config.enable_text_state and window.text_len:
-            text = (k[: window.text_len], v[: window.text_len], beta[: window.text_len])
+            text_k = k[: window.text_len]
+            text_v = v[: window.text_len]
+            if redistributed is not None:
+                text_k = text_k.contiguous()
+                text_v = text_v.contiguous()
+            text = (text_k, text_v, beta[: window.text_len])
 
         def by_frame(tokens: torch.Tensor) -> torch.Tensor:  # [F*S, h, d] -> [F, h, S, d]
             return tokens.view(frames, per_frame, heads, -1).transpose(1, 2).contiguous()
 
+        k5_enabled = os.getenv("K5_LO_POLICY") == "uniform"
         video_beta = beta[rows].view(frames, per_frame, heads).transpose(1, 2)
         frame_mean = (
             x[rows].view(frames, per_frame, -1).mean(dim=1, dtype=torch.float32)
@@ -681,7 +689,27 @@ class VDNLinearBranch(nn.Module):
             )
             clipped = [(max(lo, 0), min(hi, frames - 1)) for lo, hi in bounds]
             text_k, text_v, text_beta = text if text is not None else (None, None, None)
-            readout = self._npu_frontend(
+            frontend = self._npu_frontend
+            compact = full = require_native = False
+            if k5_enabled:
+                from rsi_observe import select_vdn_compact, full_vdn_requested, record_full_vdn
+
+                native_shape = (
+                    q.device.type == 'npu' and q.dtype == torch.bfloat16
+                    and k.dtype == v.dtype == q.dtype
+                    and (frames, heads, per_frame, head_dim) == (35, 7, 1008, 128)
+                    and short_conv is not None and set(short_conv) == {'k', 'v'}
+                    and all(s.shape == (896, 1, 5, 5) and t.shape == (896, 5) for s, t in short_conv.values())
+                )
+                compact = select_vdn_compact(self._npu_frontend, native_shape) if redistributed is None else native_shape
+                frontend = self._npu_frontend
+                full = full_vdn_requested() or redistributed is not None
+                require_native = full and compact
+                if compact and not full:
+                    from .vdn_compact_frontend import vdn_forward_from_features
+
+                    frontend = vdn_forward_from_features
+            readout = frontend(
                 raw_frames(q),
                 raw_frames(k),
                 raw_frames(v),
@@ -697,7 +725,11 @@ class VDNLinearBranch(nn.Module):
                 text_beta=text_beta,
                 short_conv=short_conv,
                 frame_size=grid[1:],
+                frame_tile=64 if compact else None,
+                **({"require_native": True} if require_native else {}),
             )
+            if full:
+                record_full_vdn()
         else:
             state = self._state(
                 by_frame(self._features("k", k[rows], grid)),
@@ -708,10 +740,17 @@ class VDNLinearBranch(nn.Module):
                 bounds,
             )
             readout = by_frame(self._features("q", q[rows], None)) @ state.transpose(-1, -2)
+        output_gate = self.output_gate(x[rows]) if redistributed is None else redistributed.output_gate
+        if k5_enabled:
+            from . import vdn_readout_fused as rsi_readout
+
+            if rsi_readout._ENABLED or redistributed is not None:
+                fused = rsi_readout.fused_readout(readout, output_gate, self.norm.weight, q.dtype)
+                if fused is not None:
+                    return rows, fused
         readout = readout.float()
         readout = readout * torch.rsqrt(readout.pow(2).mean(-1, keepdim=True) + 1e-6) * self.norm.weight.float()
-        gate = self.output_gate(x[rows]) if redistributed is None else redistributed.output_gate
-        gate = gate.float().view(frames, per_frame, heads, head_dim)
+        gate = output_gate.float().view(frames, per_frame, heads, head_dim)
         out = (readout.transpose(1, 2) * gate).to(q.dtype)
         return rows, out.reshape(frames * per_frame, heads * head_dim)
 

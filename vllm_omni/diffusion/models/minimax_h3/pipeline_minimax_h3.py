@@ -1387,7 +1387,8 @@ class MiniMaxH3Pipeline(
                 ),
             )
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed else nullcontext():
+        k5_enabled = os.getenv("K5_LO_POLICY") == "uniform"
+        with torch.device("meta") if file_backed or k5_enabled else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=transformer_quant_config,
@@ -1430,7 +1431,16 @@ class MiniMaxH3Pipeline(
                 self._vdn.root,
             )
             # The hybrid modules must exist before the branch tensors stream in.
-            self.transformer.enable_vdn(self._vdn.config)
+            with torch.device("meta") if k5_enabled else nullcontext():
+                self.transformer.enable_vdn(self._vdn.config)
+            if k5_enabled:
+                from k5_formal_install import install
+
+                with torch.device("cpu"):
+                    self._k5_profile_names, self._k5_profile_offloader = install(self.transformer, self._vdn, self.device)
+                self.weights_sources = [source for source in self.weights_sources if source.prefix != "transformer."]
+        elif k5_enabled:
+            raise ValueError("The K5 capture service requires the pinned VDN adapter")
         if self._vdn is None and not modular:
             self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
         if self._regenerate is not None:
@@ -1717,6 +1727,9 @@ class MiniMaxH3Pipeline(
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
         loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
+        k5_names = getattr(self, "_k5_profile_names", None)
+        if k5_names is not None:
+            loaded_with_prefix.update(f"transformer.{name}" for name in k5_names)
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
         for prefix, grouped_weights in groupby(weights, key=source_prefix):
@@ -1756,7 +1769,7 @@ class MiniMaxH3Pipeline(
             if component is None:
                 continue
             loaded_with_prefix.update(f"{component_name}.{name}" for name, _ in component.named_parameters())
-        if self._vdn is not None:
+        if self._vdn is not None and k5_names is None:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
             if self.parallel_config.ulysses_degree == 8:
                 self._vdn.validate_usp8_weights(self.transformer)
@@ -2370,6 +2383,17 @@ class MiniMaxH3Pipeline(
 
     @contextmanager
     def _resident_dit_layers_on_device(self, *, enabled: bool = True):
+        offloader = getattr(self, "_k5_profile_offloader", None)
+        if offloader is not None and enabled:
+            try:
+                offloader.activate()
+                yield
+            except BaseException:
+                offloader.deactivate()
+                raise
+            else:
+                offloader.park_device()
+            return
         offloader = getattr(self, "_file_backed_dit", None)
         if offloader is not None and enabled:
             try:
@@ -2861,6 +2885,11 @@ class MiniMaxH3Pipeline(
                 None if request_context is None else request_context.pop("precomputed_visual_condition_noise", None)
             ),
         )
+        k5_enabled = getattr(self, "_k5_profile_offloader", None) is not None
+        if k5_enabled:
+            import rsi_observe
+
+            inputs = rsi_observe.prepare_dit_inputs(inputs)
         branch = inputs["branch"]
         transformer = self._transformer_for_task(task)
         # Each pass (including each output and hi-res refine) owns its cache.
@@ -2879,7 +2908,13 @@ class MiniMaxH3Pipeline(
             eagle_engagement = log_eagle_engagement(steps)
         step_profiler = None
         profile_dir = os.getenv("H3_VDN_STEP_PROFILE_DIR")
-        if profile_dir and self._vdn is not None and self.device.type == "npu" and _dit_rank_world()[1] == 0:
+        if k5_enabled:
+            from cross_step_prefetch import bind_euler_pass
+
+            step_profiler = bind_euler_pass(
+                rsi_observe.step_context, total_steps=steps, sampler=inputs["sampler"]
+            )
+        elif profile_dir and self._vdn is not None and self.device.type == "npu" and _dit_rank_world()[1] == 0:
             from .vdn_sp import arm_step4_profile
 
             step_profiler = arm_step4_profile(profile_dir)
@@ -2906,6 +2941,8 @@ class MiniMaxH3Pipeline(
                     update_progress=lambda step, video, audio: progress.update(),
                     step_profiler=step_profiler,
                 )
+        if k5_enabled:
+            rsi_observe.finish(video_rows, audio_rows)
 
         # keep_steps: after the mid-loop switch the running rows live on the
         # image-only base layout, so unpack against the branch that was

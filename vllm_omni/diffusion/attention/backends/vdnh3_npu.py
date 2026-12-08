@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, partial
 
+import os
+
 import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
@@ -135,6 +137,8 @@ def _laser_window(query, key, value, window, scale, input_scale):
 
         if is_a5_device():
             raise ValueError("VDN Laser is unavailable on Ascend A5. Select the flash_attn provider.")
+    if os.getenv("K5_LO_POLICY") == "uniform":
+        __import__("rsi_observe").capture_laser_inputs(query, key, value, window, scale, input_scale)
     laser_attention = _mindie_ops().laser_attention
 
     # Reuse the forward-local BNSD K/V bank across query groups. Keep FP16
@@ -536,3 +540,27 @@ def vdn_window_attention_npu(
             eagle_score_gather_once,
         )
     raise ValueError(f"Unsupported VDN NPU provider {provider!r}")
+
+
+
+_BASELINE_LASER_WINDOW = _laser_window
+_LASER_REQUEST_PROVIDERS = {"BASE": _BASELINE_LASER_WINDOW}
+_LASER_VARIANT_SHA256 = {'TILEQ': '0624bda9bfec3b6c7ecdfaf692b9c07675ced41ab0b5d51f68310ec44f9d6a27', 'TILE': '620bc75e3b8ef34036cd2cf9d424e8e516667bc466ca104d7afa4fa7b0bcb546', 'BOTH': '4b676e6ec385ffd00f09b37d829ea9c9e9ef1ceb1c00f19ad4fdcf1ef4db24a3', 'P0': '2364836f1592d1dc605c04ef8f493379c7a0f34d901871a85df9ef441139c61d', 'P02': '9f0bedd345ae85e39cdd368784bd6adf176513d5c27877f3cae6a93006b2fe9f'}
+
+
+def select_laser_for_request(variant):
+    import hashlib
+    import importlib.util
+    from pathlib import Path
+
+    global _laser_window
+    if variant not in _LASER_REQUEST_PROVIDERS:
+        expected = _LASER_VARIANT_SHA256[variant]
+        name = f"_rsi_{variant.lower()}"
+        path = Path(__file__).with_name(f"vdnh3_npu{name}.py")
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == expected
+        spec = importlib.util.spec_from_file_location(f"{__package__}.{name}", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _LASER_REQUEST_PROVIDERS[variant] = module._laser_window
+    _laser_window = _LASER_REQUEST_PROVIDERS[variant]

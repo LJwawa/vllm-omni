@@ -1179,6 +1179,21 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             if quant_method is None or not isinstance(quant_method, QuantizeMethodBase):
                 continue
 
+            offloader = getattr(model, "_k5_profile_offloader", None)
+            if offloader is not None and module_name.startswith("transformer."):
+                from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+                meta_names = {
+                    f"{module_name.removeprefix('transformer.')}.{name}"
+                    for name, tensor in (*module.named_parameters(), *module.named_buffers())
+                    if tensor.is_meta
+                }
+                if meta_names:
+                    if type(quant_method) is not UnquantizedLinearMethod or not meta_names <= offloader.targets.keys():
+                        raise ValueError(f"Unsupported K5 file-backed layer: {module_name}")
+                    # K5 binds the validated raw or W8A8 layout per layer at execution.
+                    continue
+
             if module_name in preprocessed_module_names:
                 with weights_already_processed():
                     quant_method.process_weights_after_loading(module)
@@ -1222,6 +1237,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 needs_device_move = module_device != target_device
 
                 if needs_device_move:
+                    if offloader is not None and any(t.is_meta for t in (*module.parameters(), *module.buffers())):
+                        raise ValueError(f"Unexpected placeholder outside K5 file-backed weights: {module_name}")
                     module.to(target_device)
 
                 quant_method.process_weights_after_loading(module)

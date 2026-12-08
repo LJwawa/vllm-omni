@@ -33,6 +33,8 @@ import inspect
 import sys
 from math import prod
 
+import os
+
 import torch
 import torch.distributed
 import vllm.distributed.parallel_state as vllm_parallel_state
@@ -1066,6 +1068,10 @@ def _initialize_model_parallel(
         ring_group=ring_pg,
         allgather_group=allgather_pg,
     )
+    if os.environ.get("K5_SOFTMAX_RETURN_AICPU") == "1":
+        from .ulysses_return_group import create_ulysses_return_group
+
+        _SP.ulysses_return_group = create_ulysses_return_group(ulysses_pg, get_world_group().cpu_group)
     if use_moe_parallel_mapping:
         # Diffusion normally uses its own SP group. Map it to vLLM PCP only for
         # expert-parallel runtimes that rely on vLLM FusedMoE group semantics.

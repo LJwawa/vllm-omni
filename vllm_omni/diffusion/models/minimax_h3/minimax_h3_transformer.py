@@ -15,6 +15,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+import os
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -1801,11 +1803,23 @@ class MiniMaxH3DiTModel(nn.Module):
                 packed_total=seq_len,
                 num_requests=num_requests,
             )
-        if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb)
+        k5_enabled = os.getenv("K5_LO_POLICY") == "uniform"
+        if k5_enabled and getattr(self, "adaln_cache", None) is not None:
+            import rsi_observe
+            rsi_observe.prepare_adaln_cache(self.adaln_cache, t_emb, self)
+
+        if k5_enabled and vdn_window is not None and hidden.shape[0] != seq_len:
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            # One table for all blocks. Each head owner needs the global row order.
+            global_rope = block_rope.new_empty((seq_len, block_rope.shape[1]))
+            torch.distributed.all_gather_into_tensor(
+                global_rope, block_rope.contiguous(), group=get_sp_group().ulysses_group
+            )
+            block_rope = global_rope
 
         vdn_sp_rope = None
-        if vdn_window is not None and self.parallel_config.ulysses_degree == 8:
+        if not k5_enabled and vdn_window is not None and self.parallel_config.ulysses_degree == 8:
             from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
             if hidden.size(0) * 8 != seq_len or block_rope.size(0) != hidden.size(0):

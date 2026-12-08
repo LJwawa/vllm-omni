@@ -1035,6 +1035,7 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
                 "Please pass argument 'allgather_group' when calling init func of SequenceParallelGroupCoordinator"
             )
         self.ulysses_group = ulysses_group
+        self.ulysses_return_group = None
         self.ring_group = ring_group
         self.allgather_group = allgather_group
 
@@ -1046,13 +1047,14 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
         self.allgather_rank = torch.distributed.get_rank(self.allgather_group)
 
     def destroy(self):
-        groups = [self.ulysses_group, self.ring_group, self.allgather_group]
+        groups = [self.ulysses_return_group, self.ulysses_group, self.ring_group, self.allgather_group]
         seen = {id(self.device_group), id(self.cpu_group)}
         for group in groups:
             if group is not None and id(group) not in seen:
                 torch.distributed.destroy_process_group(group)
                 seen.add(id(group))
         self.ulysses_group = None
+        self.ulysses_return_group = None
         self.ring_group = None
         self.allgather_group = None
         super().destroy()

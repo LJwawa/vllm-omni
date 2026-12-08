@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -11,6 +12,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+from vllm.distributed import get_tp_group
+from vllm.logger import init_logger
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -29,6 +32,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDN_SOFTMAX_GATE_KEY, VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
+from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
+from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_world_size, get_sp_group
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
 from vllm_omni.diffusion.layers.activation import SiluAndMul
@@ -41,6 +46,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
+from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
@@ -51,6 +57,8 @@ if TYPE_CHECKING:
 
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+
+logger = init_logger(__name__)
 
 _BF16_DTYPE = torch.bfloat16
 _FP32_DTYPE = torch.float32
@@ -136,6 +144,79 @@ def _vdn_requires_vdnh3_candidate(record: ScheduleCandidate) -> str | None:
         "the VDN-H3 checkpoint pairs its learned attention half with the VDNH3_ATTN frame window, which "
         "every other backend ignores, so every DiT profile must select VDNH3_ATTN"
     )
+
+
+def _vdn_project_output(out, out_proj, vdn, x, q, k, v, window):
+    """Experimentally overlap the softmax TP sum with the local VDN readout."""
+    if vdn is not None and os.getenv("VDN_RSI_ASYNC_SOFTMAX_AR") == "1":
+        group = None
+        reason = None
+        if not current_omni_platform.is_npu():
+            reason = "platform"
+        elif type(out_proj) is not RowParallelLinear:
+            reason = "projection wrapper"
+        elif out_proj.tp_size <= 1:
+            reason = "TP=1"
+        elif get_sequence_parallel_world_size() != 1:
+            reason = "sequence parallelism"
+        elif (
+            not out_proj.input_is_parallel
+            or not out_proj.reduce_results
+            or out_proj.bias is not None
+            or not out_proj.return_bias
+            or type(out_proj.quant_method) is not UnquantizedLinearMethod
+            or "forward" in out_proj.__dict__
+            or getattr(out_proj, "_compiled_call_impl", None) is not None
+            or torch.compiler.is_compiling()
+            or torch.is_grad_enabled()
+        ):
+            reason = "projection contract"
+        elif (
+            out_proj._forward_hooks
+            or out_proj._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+        ):
+            reason = "projection forward hooks"
+        else:
+            group = get_tp_group()
+            # This coordinator's synchronous all_reduce is an in-place device SUM.
+            if type(group) is not GroupCoordinator:
+                reason = "TP coordinator"
+            elif (
+                group.world_size != out_proj.tp_size
+                or group.rank_in_group != out_proj.tp_rank
+                or group.device_group is None
+            ):
+                reason = "TP group mismatch"
+            elif torch.distributed.get_backend(group.device_group) != "hccl":
+                reason = "TP device backend"
+        logger.info_once(
+            "VDN RSI async softmax AR rank=%s: %s",
+            getattr(out_proj, "tp_rank", "unknown"),
+            "selected" if reason is None else f"fallback ({reason})",
+            scope="process",
+        )
+        if reason is None:
+            assert group is not None
+            # Same bias-free, already-sharded GEMM used by RowParallelLinear.forward.
+            out = out_proj.quant_method.apply(out_proj, out, None)
+            work = torch.distributed.all_reduce(
+                out, op=torch.distributed.ReduceOp.SUM, group=group.device_group, async_op=True
+            )
+            try:
+                branch = vdn.linear_attention(x, q, k, v, window)
+            finally:
+                # Wait before the linear output projection issues the next TP SUM.
+                work.wait()
+            if branch is not None:
+                rows, readout = branch
+                out[rows] += vdn.to_out_linear(readout)[0]
+            return out
+    out, _ = out_proj(out)
+    if vdn is not None:
+        out = vdn.add_linear(out, x, q, k, v, window)
+    return out
 
 
 @dataclass
@@ -328,6 +409,8 @@ class MiniMaxH3Attention(nn.Module):
             prefix=f"{self._prefix}.vdn",
         )
         self.attention.add_schedule_candidate_check(_vdn_requires_vdnh3_candidate)
+        if get_sequence_parallel_world_size() > 1:
+            self.attention.skip_sequence_parallel = True
 
     def _apply_rope(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
         """Rotate the first rot_dim head dims; pass the rest through.
@@ -555,6 +638,18 @@ class MiniMaxH3Attention(nn.Module):
         all-to-all restores the row shard before the output projection.
         """
         total = x.shape[0]
+        if os.getenv("K5_LO_POLICY") == "uniform" and self.vdn is not None and get_sequence_parallel_world_size() > 1:
+            from .vdn_k5_sp import run_attention
+
+            if vdn_window is None or num_requests != 1 or reference_kv_state is not None or reference_isolation is not None:
+                raise ValueError("VDN SP8 requires one complete VDN window without reference KV shortcuts")
+            sp_group = get_sp_group()
+            return run_attention(
+                self, x, rope_table, vdn_window, sp_group.ulysses_group,
+                return_group=sp_group.ulysses_return_group,
+                cu_seqlens=cu_seqlens, max_seqlen=max_seqlen,
+                packed_total=packed_total, num_requests=num_requests,
+            )
         if vdn_sp_rope is not None:
             from .vdn_sp import run_vdn_ulysses
 
@@ -626,10 +721,7 @@ class MiniMaxH3Attention(nn.Module):
         if self.vdn is not None and not fused_vdn_gate:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
-        out, _ = self.out_proj(out)
-        if self.vdn is not None:
-            out = self.vdn.add_linear(out, x, q_raw, k_raw, v, vdn_window)
-        return out
+        return _vdn_project_output(out, self.out_proj, self.vdn, x, q_raw, k_raw, v, vdn_window)
 
 
 class MiniMaxH3MLP(nn.Module):
