@@ -29,4 +29,4 @@ exec vllm-omni serve /models/MiniMax-H3 --omni --host 127.0.0.1 --port 19085 \
   --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 8 \
   --enforce-eager --enable-diffusion-pipeline-profiler \
   --lora-path "$run/weights/vdn-minimax-h3/stage-dmd-step-250" \
-  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"eagle_bsa"}}}'
+  --diffusion-attention-config '{"per_role":{"minimax_h3.dit":{"backend":"VDNH3_ATTN","vdn_npu_provider":"eagle_bsa","vdn_npu_sparsity":0.8}}}'
