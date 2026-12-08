@@ -61,6 +61,7 @@ ACTIVATION_SCHEMES = ["dynamic"]
 # dimension exceeds this, and it fails at the first forward rather than at load
 # time. Layers still wider than the limit after TP sharding stay unquantized.
 NPU_QUANT_MATMUL_MAX_OUT_FEATURES = 65535
+_NPU_INT8_OUTPUT_CHUNK = 32768
 
 logger = init_logger(__name__)
 
@@ -174,10 +175,12 @@ class DiffusionInt8Config(QuantizationConfig):
         is_checkpoint_int8_serialized: bool = False,
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
+        split_wide_npu: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
+        self.split_wide_npu = split_wide_npu
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -218,6 +221,7 @@ class DiffusionInt8Config(QuantizationConfig):
             is_checkpoint_int8_serialized=is_checkpoint_int8_serialized,
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
+            split_wide_npu=cls.get_from_keys_or(config, ["split_wide_npu"], False),
         )
 
     def get_quant_method(
@@ -508,12 +512,24 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         super().__init__(quant_config)
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
-        if _fell_back_to_unquantized_npu(layer, *args, **kwargs):
+        if self.quant_config.split_wide_npu is not True and _fell_back_to_unquantized_npu(layer, *args, **kwargs):
             return
         super().create_weights(layer, *args, **kwargs)
 
+    def _pack_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        out, width = weight.shape
+        if self.quant_config.split_wide_npu is not True or out <= NPU_QUANT_MATMUL_MAX_OUT_FEATURES:
+            return weight.t().contiguous()
+        # Store each [K, chunk] matrix consecutively in ordinary ND storage.
+        # A layerwise offload slot can restore the same parameter and strides.
+        packed = torch.empty_like(weight, memory_format=torch.contiguous_format)
+        for start in range(0, out, _NPU_INT8_OUTPUT_CHUNK):
+            stop = min(start + _NPU_INT8_OUTPUT_CHUNK, out)
+            packed[start:stop].view(width, stop - start).copy_(weight[start:stop].t())
+        return packed
+
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer.weight.data = layer.weight.data.t().contiguous()
+        layer.weight.data = self._pack_weight(layer.weight.data)
         layer.weight_scale.data = layer.weight_scale.data.squeeze()
 
     def apply(
@@ -527,6 +543,23 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
 
         x = x.reshape(-1, ori_shape[-1])
         quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
+        out = layer.weight_scale.numel()
+        if self.quant_config.split_wide_npu is True and out > NPU_QUANT_MATMUL_MAX_OUT_FEATURES:
+            outputs = []
+            for start in range(0, out, _NPU_INT8_OUTPUT_CHUNK):
+                stop = min(start + _NPU_INT8_OUTPUT_CHUNK, out)
+                weight = layer.weight[start:stop].view(x.size(1), stop - start)
+                outputs.append(
+                    torch_npu.npu_quant_matmul(
+                        quantized_x,
+                        weight,
+                        layer.weight_scale[start:stop],
+                        bias=bias[start:stop].float() if bias is not None else None,
+                        pertoken_scale=pertoken_scale,
+                        output_dtype=ori_dtype,
+                    )
+                )
+            return torch.cat(outputs, dim=-1).reshape(*ori_shape[:-1], out)
 
         output = torch_npu.npu_quant_matmul(
             quantized_x,
@@ -585,7 +618,7 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
         # NPUInt8LinearMethod's override is unreachable from here: LazyWeightMixin
         # comes first in the MRO and does not call super().
-        if _fell_back_to_unquantized_npu(layer, *args, **kwargs):
+        if self.quant_config.split_wide_npu is not True and _fell_back_to_unquantized_npu(layer, *args, **kwargs):
             return
         super().create_weights(layer, *args, **kwargs)
 
@@ -607,7 +640,7 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         weight = layer.weight
         qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
 
-        qweight = qweight.t().contiguous()
+        qweight = self._pack_weight(qweight)
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)

@@ -3,6 +3,7 @@
 """Unit tests for Int8 quantization config."""
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -29,6 +30,44 @@ def test_int8_config_creation():
     config = build_quant_config("int8")
     assert config is not None
     assert config.get_name() == "int8"
+
+
+def test_npu_wide_int8_chunks_survive_storage_reload(monkeypatch):
+    from vllm_omni.quantization import int8_config
+
+    outputs, inputs = 96768, 4
+    weight = (torch.arange(outputs * inputs).view(outputs, inputs) % 13 - 6).to(torch.int8)
+    scale = torch.linspace(0.125, 0.5, outputs)
+    bias = torch.linspace(-1, 1, outputs)
+    x = torch.tensor([[1, 2, -3, 4]], dtype=torch.bfloat16)
+    widths = []
+    activation_quantizations = []
+
+    def quantize(value):
+        activation_quantizations.append(value.shape)
+        return value.to(torch.int8), torch.ones(value.size(0))
+
+    def matmul(q, packed, scales, *, bias, pertoken_scale, output_dtype):
+        widths.append(packed.size(1))
+        return ((q.float() @ packed.float()) * scales + bias).to(output_dtype)
+
+    monkeypatch.setattr(
+        int8_config, "torch_npu", SimpleNamespace(npu_dynamic_quant=quantize, npu_quant_matmul=matmul), raising=False
+    )
+    method = int8_config.NPUInt8LinearMethod(int8_config.DiffusionInt8Config(split_wide_npu=True))
+    layer = Module()
+    layer.weight = Parameter(weight.clone(), requires_grad=False)
+    layer.weight_scale = Parameter(scale.clone(), requires_grad=False)
+    method.process_weights_after_loading(layer)
+    # Layerwise offload restores a flat backing buffer and reconstructs each
+    # tensor as a view with its original shape and stride.
+    slot = torch.cat((torch.zeros(32, dtype=torch.int8), layer.weight.flatten()))
+    layer.weight.data = slot[32:].view_as(layer.weight)
+    actual = method.apply(layer, x, bias)
+    expected = ((x.float() @ weight.float().t()) * scale + bias).bfloat16()
+    assert torch.equal(actual, expected)
+    assert widths == [32768, 32768, 31232]
+    assert activation_quantizations == [x.shape]
 
 
 def test_none_quantization():
