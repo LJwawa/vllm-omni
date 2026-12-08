@@ -75,6 +75,7 @@ Visit our [documentation](https://vllm-omni.readthedocs.io/en/latest/) to learn 
 - [Nightly CUDA Docker images](https://hub.docker.com/r/vllm/vllm-omni/tags?name=nightly) built from the latest `main`
 - [List of Supported Models](https://vllm-omni.readthedocs.io/en/latest/models/supported_models/)
 - [Deployment Recipes](https://recipes.vllm.ai) for vLLM-Omni model serving
+- [MiniMax H3 VDN K5 SP8 on Ascend](tools/ascend/vdn/k5-sp8-framework/README.md) for framework performance validation and step-4 profiling.
 
 ## Contributing
 
