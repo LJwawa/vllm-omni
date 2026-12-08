@@ -71,6 +71,8 @@ different step count, shift, or sampler are rejected.
 
 The [VDN G3 progress tracker](vdn_g3_optimization_progress.md) lists the
 optimization switches and validation status.
+The [A2 USP8 and Eagle reproduction](vdn_eagle_usp8_a2.md) covers Ref2VA
+with W8A8, layerwise offload, RF 0.8 and rank-0 profiling.
 
 The Ascend implementation uses BF16, one packed request per DiT forward,
 tensor parallelism, and a resident DiT. Use an Ascend runtime with

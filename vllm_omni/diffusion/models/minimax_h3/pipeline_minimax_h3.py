@@ -2877,6 +2877,12 @@ class MiniMaxH3Pipeline(
             from vllm_omni.diffusion.attention.backends.vdnh3_npu import log_eagle_engagement
 
             eagle_engagement = log_eagle_engagement(steps)
+        step_profiler = None
+        profile_dir = os.getenv("H3_VDN_STEP_PROFILE_DIR")
+        if profile_dir and self._vdn is not None and self.device.type == "npu" and _dit_rank_world()[1] == 0:
+            from .vdn_sp import arm_step4_profile
+
+            step_profiler = arm_step4_profile(profile_dir)
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
             with self.progress_bar(total=steps) as progress, eagle_engagement:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
@@ -2898,6 +2904,7 @@ class MiniMaxH3Pipeline(
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
                     update_progress=lambda step, video, audio: progress.update(),
+                    step_profiler=step_profiler,
                 )
 
         # keep_steps: after the mid-loop switch the running rows live on the

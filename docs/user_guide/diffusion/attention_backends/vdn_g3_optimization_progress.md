@@ -54,11 +54,11 @@ contiguous query span in grouped job order. Default is `false`. If grouping
 reorders rows or the input is strided, pack gathers the original rows.
 No changes to the KV layout, page table, masks or output order are needed.
 
-The reconstructed Ref2VA window has one contiguous span of 35,280 query
-rows. With a contiguous BF16 input this avoids approximately 126 MB of
-logical reads and writes per layer. CPU tests verify shared storage on
-the supported path, exact output and the strided/reordered fallbacks.
-NPU view compatibility and timing are pending.
+Before adding global rows to the paged consumer, the reconstructed Ref2VA
+window had one contiguous span of 35,280 query rows. The current paged
+plan packs 80,731 rows from grouped ranges separated by anchor frames.
+That case uses a gather. CPU tests verify shared storage for an eligible
+span and exact output for strided or reordered layouts.
 
 ### B1. Paged KV pack
 
@@ -230,7 +230,7 @@ Any new G3-specific switch belongs with its implementation.
 
 | Item | Current state and next dependency | Feature switch |
 | --- | --- | --- |
-| C1. VDN Ulysses/Ring | Base H3 has sequence parallelism. VDN was reproduced with a separate K5 overlay, while the normal serving route here accepts TP and rejects SP. Porting the overlay path needs multi-rank validation. | `--tensor-parallel-size` for this route. |
+| C1. VDN Ulysses/Ring | The normal entry implements pure USP8, with packed QKV exchange, frame statistics, local-head Eagle, and reverse exchange for both branches. Gloo covers the layout. A2 HCCL and end-to-end media validation are pending. | `--usp 8 --ring 1 --tensor-parallel-size 1` with the Eagle A2 recipe. |
 | C2. Reverse AICPU | The production VDN path needs the reverse exchange and its AICPU payload after C1. | No VDN switch. |
 | C3. Gather bridge | The fused gather and linear bridge needs the VDN parallel row layout and state contract. | No VDN switch. |
 | C4. All-to-all pack | The framework has a packed QKV exchange. VDN still needs C1 and its own gate/state packing. | `VLLM_OMNI_PACKED_QKV=1` for supported Ulysses paths. |
@@ -239,14 +239,14 @@ Any new G3-specific switch belongs with its implementation.
 | D1. Quantized BMM and SwiGLU | Base H3 has an FC1/SwiGLU route. The VDN Ascend route needs a compatible quantized operator and checkpoint validation. | No VDN switch. |
 | D2. Split norm, RoPE and concat | H3 already calls MindIE-SD split/norm/RoPE/concat on Ascend when available. The reference's QKV exchange layout remains part of C1/C4. | Selected by backend availability. |
 | D3. Modulation | Indexed modulation is in the model. The G3 kernel and its VDN parity remain pending. | No G3-specific switch. |
-| D4. Weight NZ | The Ascend VDN serving contract currently requires BF16. The proposed quantized NZ layout needs a compatible checkpoint and D1. | No G3-specific switch. |
+| D4. Weight NZ | USP8 uses online W8A8. Widths above the QBMM limit are staged in bounded ND chunks. K5's host NZ prepacking and fixed slots remain separate. | `split_wide_npu: true` in the online INT8 config. |
 | D5. Linear epilogue | The VDN-specific epilogue needs the intended linear output and communication layout. | No G3-specific switch. |
 
 ### Loading, media and follow-on experiments
 
 | Item | Current state and next dependency | Feature switch |
 | --- | --- | --- |
-| E1. Resident and offloaded components | VDN Ascend requires a resident DiT. G3 placement of other components and a layerwise VDN weight-loading plan remain pending. | Existing component offload settings, subject to the resident DiT rule. |
+| E1. Resident and offloaded components | USP8 uses rank-local DiT layerwise offload after the loader fuses the adapter and quantizes weights. | `--diffusion-offload-config '{"mode":"layer","components":["dit"]}'`. |
 | E2. AdaLN cache and warm steps | H3 has an AdaLN cache. G3 warm-step setup and timing for the Ref2VA workload remain pending. | `minimax_h3_ref_adaln_cache_path` in `--cache-config` for the Ref2VA cache. |
 | E3. VAE encoder | H3 has a VAE encoder. The G3 encoder overlay and reference-media parity remain pending. | No G3-specific switch. |
 | E4. VAE decoder | H3 has tiled and parallel decode settings. The G3 Ref2VA combination still needs device and media validation. | `--vae-patch-parallel-size`, `--vae-parallel-mode tile`. |

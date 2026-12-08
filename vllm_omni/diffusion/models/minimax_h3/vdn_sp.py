@@ -3,6 +3,9 @@
 
 """Pure Ulysses for both VDN attention branches."""
 
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+
 import torch
 import torch.distributed as dist
 
@@ -10,6 +13,37 @@ from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
 
 from .vdnh3 import VDNRedistributedLinearInput
+
+
+def arm_step4_profile(directory: str):
+    """Consume a local marker and profile only step four of this denoise pass."""
+    root = Path(directory)
+    try:
+        (root / "step4.request").unlink()
+    except FileNotFoundError:
+        return None
+
+    from torch_npu import profiler
+
+    @contextmanager
+    def capture():
+        with profiler.profile(
+            activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+            schedule=profiler.schedule(wait=0, warmup=0, active=1, repeat=1),
+            experimental_config=profiler._ExperimentalConfig(
+                profiler_level=profiler.ProfilerLevel.Level1, aic_metrics=profiler.AiCMetrics.PipeUtilization
+            ),
+            record_shapes=True,
+            on_trace_ready=profiler.tensorboard_trace_handler(str(root), analyse_flag=False),
+        ) as active:
+            with torch.profiler.record_function("VDN_Eagle_DiT_step_4"):
+                yield
+            active.step()
+
+    def step_profile(step):
+        return capture() if step == 3 else nullcontext()
+
+    return step_profile
 
 
 def _exchange(send: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
