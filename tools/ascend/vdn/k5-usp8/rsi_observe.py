@@ -185,11 +185,11 @@ def finish(video,audio):
     if c.get('label'):
         out=_ROOT/'results'/c['attempt']
         from fla_npu.ops.vdn import _manual as vdn_manual
-        cache = vdn_manual._device_bounds.cache_info()
+        cache_info = getattr(getattr(vdn_manual, "_device_bounds", None), "cache_info", None)
         (out/f"static-bounds-rank{rank}.json").write_text(json.dumps({
             "rank": rank,
             "wrapper": str(Path(vdn_manual.__file__).resolve()),
-            "bounds_cache": cache._asdict(),
+            "bounds_cache": cache_info()._asdict() if callable(cache_info) else None,
         }))
         (out/f"{c['label']}-vdn-tile-rank{rank}.json").write_text(json.dumps({
             "compact_calls": _vdn_tile_counts[0], "compact_fallback": _vdn_tile_counts[1],
