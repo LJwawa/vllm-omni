@@ -1,15 +1,46 @@
 """Install the uniform LO policy on the existing K5 SP8 formal service."""
 
 import os
+from functools import wraps
 from pathlib import Path
 
+import torch
 import torch.distributed as dist
+import torch_npu
 
 from check_dit_lo import attach_offload
-from prepare_weights import ADAPTER, BASE
+from ffn1_host_nz import FRACTAL_NZ
 from host_packed_projections import HostPackedProjectionsLO
+from prepare_weights import ADAPTER, BASE
+from same_service_control import enabled, request_features
 from vdn_lo import branch_sources, indexed_sources
 from vdn_w8a8 import enable_w8a8
+
+
+def _wrap_w8a8_mlp(mlp):
+    baseline = mlp.forward
+
+    @wraps(baseline)
+    def forward(x):
+        if not enabled("K5_EAGLE_W8A8_SWIGLU") or x.numel() == 0 or x.dtype not in (torch.float16, torch.bfloat16):
+            return baseline(x)
+
+        from mindiesd.layers._custom_ops import eagle_quant_batch_matmul_swiglu
+
+        fc1 = mlp.fc1
+        rows = x.reshape(-1, x.shape[-1]).contiguous()
+        values, scales = torch_npu.npu_dynamic_quant(rows)
+        weight = torch_npu.npu_format_cast(fc1.w8_weight, FRACTAL_NZ)
+        hidden = eagle_quant_batch_matmul_swiglu(
+            values,
+            weight,
+            fc1.w8_scale,
+            pertoken_scale=scales,
+            output_dtype=x.dtype,
+        )
+        return mlp.fc2(hidden.reshape(*x.shape[:-1], hidden.shape[-1]))[0]
+
+    return forward
 
 
 def install(model, checkpoint, device):
@@ -26,6 +57,8 @@ def install(model, checkpoint, device):
     if set(branch_names) != model.vdn_parameter_names():
         raise ValueError("K5 linear branch weights do not match the service model")
     enable_w8a8(model)
+    for block in model.blocks:
+        block.mlp.forward = _wrap_w8a8_mlp(block.mlp)
 
     placement = os.environ["K5_CACHE_PLACEMENT"]
     if placement != "all" or len(model.blocks) != 50:
@@ -45,9 +78,6 @@ def install(model, checkpoint, device):
     print(f"K5_PROFILE_READY rank={rank} sp=8 tp=1 w8a8=1 adaln=runtime blocks={len(model.blocks)}", flush=True)
     return names, offload
 
-
-from functools import wraps
-from same_service_control import request_features
 
 _install = install
 
