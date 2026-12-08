@@ -20,6 +20,7 @@ export HCCL_OP_EXPANSION_MODE=AIV
 unset HCCL_DETERMINISTIC
 export MASTER_PORT=29685 OMP_NUM_THREADS=8 VDN_SP_SERIAL=0
 export TRITON_CACHE_DIR="$run/cache/triton" TORCH_EXTENSIONS_DIR="$run/cache/torch-extensions" ASCEND_CACHE_PATH="$run/cache/ascend"
+mkdir -p "$TRITON_CACHE_DIR" "$TORCH_EXTENSIONS_DIR" "$ASCEND_CACHE_PATH"
 cd "$run/K5-sp8"
 python3 -u -c 'import vllm_omni, rsi_observe; from importlib.util import find_spec; print("K5_PINNED_SOURCE", vllm_omni.__file__, rsi_observe.__file__, find_spec("k5_formal_install").origin, flush=True)'
 exec vllm-omni serve /models/MiniMax-H3 --omni --host 127.0.0.1 --port 19085 \
