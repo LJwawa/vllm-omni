@@ -18,7 +18,7 @@ class EagleRestorePlan:
     # Dense rows index a compact dense bank as -1 - row. Sparse rows index
     # the packed BSA bank directly. Padding is beyond the end of this map.
     source: torch.Tensor
-    verified: dict[tuple[int, int, int, bool], bool] = field(default_factory=dict, compare=False)
+    verified: dict[tuple[int, int, int, tuple[int, ...] | None], bool] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -89,15 +89,17 @@ if HAS_TRITON:
         has_dense: tl.constexpr,
         grid_size: tl.constexpr,
         tile_rows: tl.constexpr,
-        tile_channels: tl.constexpr,
     ):
-        channel = tl.arange(0, tile_channels)
-        head = channel // 128
-        for base in range(tl.program_id(0) * tile_rows, total, grid_size * tile_rows):
-            row = base + tl.arange(0, tile_rows)
+        dim = tl.arange(0, 128)
+        for task in range(tl.program_id(0), tl.cdiv(total, tile_rows) * heads, grid_size):
+            # A task owns one real head. With a flattened power-of-two channel
+            # tile, head 7 in an H=7 row addresses head 0 in the following row.
+            head = task % heads
+            channel = head * 128 + dim
+            row = (task // heads) * tile_rows + tl.arange(0, tile_rows)
             src = tl.load(source + row, row < used, other=0)
-            active = (row[:, None] < used) & (head[None, :] < heads)
-            data = tl.full((tile_rows, tile_channels), 0, tl.float32)
+            active = row[:, None] < used
+            data = tl.full((tile_rows, 128), 0, tl.float32)
             if has_sparse:
                 keep = (src >= 0) & (src < sparse_rows)
                 safe = tl.where(keep, src, 0).to(tl.int64)
@@ -117,12 +119,13 @@ if HAS_TRITON:
                 ).to(tl.float32)
                 data = tl.where(keep[:, None], dense_data, data)
             if has_gate:
-                g = tl.load(gate + row[:, None] * gate_stride_row + head[None, :] * gate_stride_head, active, other=0)
+                safe_row = tl.where(row < used, row, 0)
+                g = tl.load(gate + safe_row[:, None] * gate_stride_row + head * gate_stride_head, active, other=0)
                 data *= g.to(tl.float32)
             tl.store(
                 output + row[:, None].to(tl.int64) * (heads * 128) + channel[None, :],
                 data,
-                (row[:, None] < total) & (head[None, :] < heads),
+                row[:, None] < total,
             )
 
 
@@ -172,8 +175,8 @@ def eagle_restore_gate(
         return restore_eagle_reference(attended, dense, source, gate, total)
     output = _restore_shape(attended, dense, source, gate, total)
     heads = attended.size(1)
-    tile_rows = 8
-    grid = min(40, triton.cdiv(total, tile_rows))
+    tile_rows = 32
+    grid = min(40, triton.cdiv(total, tile_rows) * heads)
     _eagle_postprocess_kernel[(grid,)](
         attended,
         dense,
@@ -192,7 +195,6 @@ def eagle_restore_gate(
         bool(dense.size(0)),
         grid,
         tile_rows,
-        triton.next_power_of_2(heads * 128),
     )
     return output
 
@@ -210,7 +212,7 @@ def postprocess_eagle(packed: EaglePackedOutput, gate: torch.Tensor | None, tota
     source = plan.source
     if not _native_supported(attended, dense):
         return eagle_restore_gate(attended, dense, source, gate, total)
-    signature = (total, attended.size(1), attended.size(2), gate is not None)
+    signature = (total, attended.size(1), attended.size(2), tuple(gate.stride()) if gate is not None else None)
     verified = plan.verified.get(signature)
     if verified is False or (verified is None and torch.npu.is_current_stream_capturing()):
         return restore_eagle_reference(attended, dense, source, gate, total)

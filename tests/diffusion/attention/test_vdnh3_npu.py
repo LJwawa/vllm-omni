@@ -492,7 +492,7 @@ def test_eagle_postprocess_npu_bitwise_and_async():
         with torch.npu.stream(stream):
             packed, gate, expected = _restore_inputs(torch.device("npu"), gated=True)
             result = postprocess_eagle(packed, gate, 10)
-            assert packed.plan.verified[(10, 7, 128, True)]
+            assert packed.plan.verified[(10, 7, 128, tuple(gate.stride()))]
             repeated = postprocess_eagle(packed, gate, 10)
             del packed, gate
         expected_results.append((stream, result, repeated, expected))
