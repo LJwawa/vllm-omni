@@ -321,15 +321,22 @@ def test_eagle_grouped_score_and_mask_counts():
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
 @pytest.mark.parametrize(
-    ("kv_head_major", "backend"),
-    [(False, "triton"), (True, "triton"), (True, "triton_page"), (True, "torch_npsd")],
+    ("kv_head_major", "backend", "tiled_pool"),
+    [
+        (False, "triton", False),
+        (True, "triton", False),
+        (True, "triton_page", False),
+        (True, "torch_npsd", False),
+        (True, "torch", True),
+    ],
 )
-def test_eagle_pool_npu_matches_reference(kv_head_major, backend):
+def test_eagle_pool_npu_matches_reference(monkeypatch, kv_head_major, backend, tiled_pool):
     from vllm.triton_utils import HAS_TRITON
 
     pytest.importorskip("torch_npu")
     if not HAS_TRITON:
         pytest.skip("Triton Ascend is required")
+    monkeypatch.setenv("H3_VDN_EAGLE_POOL_BACKEND", "head" if tiled_pool else "legacy")
     (q, k, v), plan, page, expected = _shared_pool_inputs(torch.device("npu"), paged=kv_head_major)
     packed = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend, plan.k_page_runs)
     reference = pack_eagle_qkv(q, k, v, plan.q_index, plan.k_index, kv_head_major, backend="torch")

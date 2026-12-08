@@ -4,6 +4,7 @@
 """Shared-page RF preprocessing for the VDN Eagle attention provider."""
 
 import math
+import os
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
@@ -326,6 +327,39 @@ if HAS_TRITON:
             else:
                 _pool_eagle_tile(key, k_records, k_pool, task - q_blocks, key_rows, kv_head_major, tile_channels)
 
+    @triton.jit
+    def _pool_eagle_head(source, records, output, block, head, source_rows, head_major: tl.constexpr):
+        begin = tl.load(records + block * 2).to(tl.int64)
+        length = tl.load(records + block * 2 + 1)
+        row = tl.arange(0, 128)
+        dim = tl.arange(0, 128)
+        if head_major:
+            base = source + head.to(tl.int64) * source_rows * 128
+            stride: tl.constexpr = 128
+        else:
+            base = source + head * 128
+            stride: tl.constexpr = 896
+        base += begin * stride
+        if length == 128:
+            values = tl.load(base + row[:, None] * stride + dim[None, :])
+        else:
+            valid = row < length
+            safe = tl.where(valid, row, 0)
+            values = tl.load(base + safe[:, None] * stride + dim[None, :], valid[:, None], other=0)
+        mean = tl.sum(values.to(tl.float32), axis=0) / length.to(tl.float32)
+        tl.store(output + (block * 7 + head) * 128 + dim, mean)
+
+    @triton.jit
+    def _eagle_pool_head_kernel(
+        query, key, q_records, k_records, q_pool, k_pool, q_blocks, total_blocks, key_rows, grid_size: tl.constexpr
+    ):
+        for task in range(tl.program_id(0), total_blocks * 7, grid_size):
+            block, head = task // 7, task % 7
+            if block < q_blocks:
+                _pool_eagle_head(query, q_records, q_pool, block, head, 0, False)
+            else:
+                _pool_eagle_head(key, k_records, k_pool, block - q_blocks, head, key_rows, True)
+
 
 @torch.library.custom_op("vllm_omni::pack_eagle_qkv", mutates_args=())
 def pack_eagle_qkv(
@@ -473,6 +507,12 @@ def eagle_pool_blocks(
         return _pool_reference(query, q_records), _pool_reference(key_tnd, k_records)
     q_pool, k_pool = _pool_shapes(query, key, q_records, k_records, kv_head_major)
     tasks = q_records.size(0) + k_records.size(0)
+    if kv_head_major and os.getenv("H3_VDN_EAGLE_POOL_BACKEND") == "head":
+        grid = min(_VECTOR_CORES, tasks * 7)
+        _eagle_pool_head_kernel[(grid,)](
+            query, key, q_records, k_records, q_pool, k_pool, q_records.size(0), tasks, key_tnd.size(0), grid
+        )
+        return q_pool, k_pool
     grid = min(_VECTOR_CORES, tasks)
     _eagle_pool_kernel[(grid,)](
         query,

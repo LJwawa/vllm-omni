@@ -105,6 +105,14 @@ scores and end-to-end mask equality. The NPU A/B test measures this option
 independently of pack. Reaching the reference's one-device-kernel score
 stage still requires the native implementation.
 
+### B4. Head-contiguous pooling
+
+Set `H3_VDN_EAGLE_POOL_BACKEND=head` on the workers to try one full
+128-by-128 FP32 reduction per page and head. NPSD keys are read in
+contiguous head tiles. Partial Q and KV records divide by their actual
+length. The default `legacy` stages eight rows at a time. A2 hardware
+parity and latency for the new reduction are pending.
+
 ### B8. Optional mask statistics
 
 The selector skips its final count reduction when Eagle needs only the
