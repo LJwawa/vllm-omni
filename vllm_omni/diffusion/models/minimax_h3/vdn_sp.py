@@ -4,6 +4,7 @@
 """Pure Ulysses for both VDN attention branches."""
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
@@ -46,45 +47,64 @@ def arm_step4_profile(directory: str):
     return step_profile
 
 
-def _exchange(send: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
+@dataclass
+class _PendingExchange:
+    # Keep both buffers alive until the collective's wait.
+    _send: torch.Tensor
+    _receive: torch.Tensor
+    _work: dist.Work
+
+    def wait(self) -> torch.Tensor:
+        self._work.wait()
+        return self._receive
+
+
+def _start_exchange(send: torch.Tensor, group: dist.ProcessGroup) -> _PendingExchange:
     receive = torch.empty_like(send)
     counts = [send.size(1)] * send.size(0)
-    dist.all_to_all_single(receive.flatten(0, 1), send.flatten(0, 1), counts, counts, group)
-    return receive
+    work = dist.all_to_all_single(receive.flatten(0, 1), send.flatten(0, 1), counts, counts, group, async_op=True)
+    return _PendingExchange(send, receive, work)
 
 
-def _sequence_to_heads(rows: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
-    """Exchange [local rows, all heads, fields] for [all rows, local heads, fields]."""
+def _start_sequence_to_heads(rows: torch.Tensor, group: dist.ProcessGroup) -> _PendingExchange:
+    """Submit the exchange from row owners to head owners."""
     size = dist.get_world_size(group)
     send = rows.unflatten(1, (size, -1)).transpose(0, 1).contiguous()
-    return _exchange(send, group).flatten(0, 1)
+    return _start_exchange(send, group)
 
 
-def _heads_to_sequence(rows: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
-    """Return [all rows, local heads, fields] to its original row owners."""
+def _start_heads_to_sequence(rows: torch.Tensor, group: dist.ProcessGroup) -> _PendingExchange:
+    """Submit the exchange back to the original row owners."""
     size = dist.get_world_size(group)
     send = rows.contiguous().unflatten(0, (size, -1))
-    return _exchange(send, group).transpose(0, 1).flatten(1, 2)
+    return _start_exchange(send, group)
 
 
-def _local_frame_sums(x: torch.Tensor, row_start: int, rows: slice, frame_tokens: int) -> torch.Tensor:
-    """Reduce whole local frames together and handle the two shard boundaries."""
-    stats = x.new_zeros(((rows.stop - rows.start) // frame_tokens, x.size(1)), dtype=torch.float32)
+def _finish_heads_to_sequence(exchange: _PendingExchange) -> torch.Tensor:
+    return exchange.wait().transpose(0, 1).flatten(1, 2)
+
+
+def _local_frame_stats(x: torch.Tensor, row_start: int, rows: slice, frame_tokens: int) -> torch.Tensor:
+    """Pack each frame's local sum and token count for one AllReduce."""
+    stats = x.new_zeros(((rows.stop - rows.start) // frame_tokens, x.size(1) + 1), dtype=torch.float32)
     start, stop = max(row_start, rows.start), min(row_start + x.size(0), rows.stop)
     if start >= stop:
         return stats
     frame, offset = divmod(start - rows.start, frame_tokens)
     if offset:
         end = min(stop, start + frame_tokens - offset)
-        stats[frame] = x[start - row_start : end - row_start].sum(0, dtype=torch.float32)
+        stats[frame, :-1] = x[start - row_start : end - row_start].sum(0, dtype=torch.float32)
+        stats[frame, -1] = end - start
         start, frame = end, frame + 1
     complete, tail = divmod(stop - start, frame_tokens)
     end = start + complete * frame_tokens
     if complete:
         full = x[start - row_start : end - row_start].unflatten(0, (complete, frame_tokens))
-        stats[frame : frame + complete] = full.sum(1, dtype=torch.float32)
+        stats[frame : frame + complete, :-1] = full.sum(1, dtype=torch.float32)
+        stats[frame : frame + complete, -1] = frame_tokens
     if tail:
-        stats[frame + complete] = x[end - row_start : stop - row_start].sum(0, dtype=torch.float32)
+        stats[frame + complete, :-1] = x[end - row_start : stop - row_start].sum(0, dtype=torch.float32)
+        stats[frame + complete, -1] = tail
     return stats
 
 
@@ -111,13 +131,29 @@ def run_vdn_ulysses(block, x, rope_table, window, *, cu_seqlens, max_seqlen, pac
     has_linear = not window.full_cover and video_rows.start < video_rows.stop
     row_start = rank * local_rows
     if has_linear:
-        frame_sum = _local_frame_sums(x, row_start, video_rows, window.tokens_per_frame)
-        frame_reduce = dist.all_reduce(frame_sum, group=group, async_op=True)
+        frame_stats = _local_frame_stats(x, row_start, video_rows, window.tokens_per_frame)
+        frame_reduce = dist.all_reduce(frame_stats, group=group, async_op=True)
 
     qkv = block.qkv_proj(x)[0]
+    qkv_dtype = qkv.dtype
     send = qkv.reshape(local_rows, 3, size, local_heads, dim).permute(2, 0, 1, 3, 4).contiguous()
-    received = _exchange(send, group).flatten(0, 1)
+    qkv_exchange = _start_exchange(send, group)
     del qkv, send
+
+    spec = block.attention.effective_attention()[2]
+    fuse_gate = spec is not None and spec.vdn_npu_eagle_fused_postprocess
+    softmax_gate = vdn.softmax_gate(x).to(qkv_dtype) if vdn.softmax_gate is not None else None
+    aux = []
+    if has_linear:
+        aux.extend(
+            (linear.output_gate(x).reshape(local_rows, heads, dim), linear.beta_proj(x)[0].sigmoid().unsqueeze(-1))
+        )
+    if fuse_gate and softmax_gate is not None:
+        aux.append(softmax_gate.unsqueeze(-1))
+    aux_exchange = _start_sequence_to_heads(torch.cat(aux, dim=-1), group) if aux else None
+
+    received = qkv_exchange.wait().flatten(0, 1)
+    del qkv_exchange
     q_raw, k_raw, v = (part.contiguous() for part in received.unbind(1))
     if rope_table is None:
         q, k = block.q_norm(q_raw), block.k_norm(k_raw)
@@ -134,17 +170,9 @@ def run_vdn_ulysses(block, x, rope_table, window, *, cu_seqlens, max_seqlen, pac
         )
     del received
 
-    spec = block.attention.effective_attention()[2]
-    fuse_gate = spec is not None and spec.vdn_npu_eagle_fused_postprocess
-    softmax_gate = vdn.softmax_gate(x).to(q.dtype) if vdn.softmax_gate is not None else None
-    aux = []
-    if has_linear:
-        aux.extend(
-            (linear.output_gate(x).reshape(local_rows, heads, dim), linear.beta_proj(x)[0].sigmoid().unsqueeze(-1))
-        )
-    if fuse_gate and softmax_gate is not None:
-        aux.append(softmax_gate.unsqueeze(-1))
-    exchanged = _sequence_to_heads(torch.cat(aux, dim=-1), group) if aux else None
+    # The fused Eagle postprocess consumes the redistributed softmax gate.
+    exchanged = aux_exchange.wait().flatten(0, 1) if aux_exchange is not None else None
+    del aux_exchange
     gate = exchanged[..., -1].contiguous() if exchanged is not None and fuse_gate and softmax_gate is not None else None
     softmax = block._run_packed_attention(
         q,
@@ -159,25 +187,33 @@ def run_vdn_ulysses(block, x, rope_table, window, *, cu_seqlens, max_seqlen, pac
         vdn_softmax_gate=gate,
         already_redistributed=True,
     )
-    softmax = _heads_to_sequence(softmax, group)
+    softmax_return = _start_heads_to_sequence(softmax, group)
+    del softmax
+
+    if has_linear:
+        assert exchanged is not None
+        frame_reduce.wait()
+        redistributed = VDNRedistributedLinearInput(
+            beta=exchanged[..., dim].contiguous(),
+            output_gate=exchanged[video_rows, :, :dim].contiguous(),
+            frame_mean=frame_stats[:, :-1] / frame_stats[:, -1:],
+            head_start=rank * local_heads,
+        )
+        readout_rows, readout = linear(x, q_raw, k_raw, v, window, redistributed=redistributed)
+        full = readout.new_zeros((packed_total, local_heads, dim))
+        full[readout_rows] = readout.unflatten(1, (local_heads, dim))
+        linear_return = _start_heads_to_sequence(full, group)
+        del full
+
+    softmax = _finish_heads_to_sequence(softmax_return)
+    del softmax_return
     if softmax_gate is not None and not fuse_gate:
         softmax = softmax * softmax_gate.unsqueeze(-1)
     projected = block.out_proj(softmax.flatten(1))[0]
     if not has_linear:
         return projected
 
-    assert exchanged is not None and frame_reduce is not None
-    frame_reduce.wait()
-    redistributed = VDNRedistributedLinearInput(
-        beta=exchanged[..., dim].contiguous(),
-        output_gate=exchanged[video_rows, :, :dim].contiguous(),
-        frame_mean=frame_sum / window.tokens_per_frame,
-        head_start=rank * local_heads,
-    )
-    readout_rows, readout = linear(x, q_raw, k_raw, v, window, redistributed=redistributed)
-    full = readout.new_zeros((packed_total, local_heads, dim))
-    full[readout_rows] = readout.unflatten(1, (local_heads, dim))
-    local = _heads_to_sequence(full, group).flatten(1)
+    local = _finish_heads_to_sequence(linear_return).flatten(1)
     start = max(0, readout_rows.start - row_start)
     stop = min(local_rows, readout_rows.stop - row_start)
     if start < stop:
