@@ -246,6 +246,39 @@ def test_vdn_ref2va_validates_startup(tmp_path, partition, task_type, overrides,
         ckpt.check_serving_contract(partition=partition, od_config=_serving_config(task_type, **overrides))
 
 
+@pytest.mark.parametrize(("eagle_nz", "eagle_swiglu"), [(False, False), (True, False), (False, True), (True, True)])
+def test_vdn_usp8_accepts_independent_eagle_features_with_offload(tmp_path, monkeypatch, eagle_nz, eagle_swiglu):
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    monkeypatch.delenv("K5_LO_POLICY", raising=False)
+    monkeypatch.setattr(vdnh3, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    attention = AttentionConfig(
+        per_role={
+            "minimax_h3": {
+                "dit": {
+                    "backend": "VDNH3_ATTN",
+                    "vdn_npu_provider": "eagle_bsa",
+                    "vdn_npu_eagle_paged": True,
+                    "vdn_npu_eagle_qbmm_swiglu": eagle_swiglu,
+                }
+            }
+        }
+    )
+    resolved, _ = attention.resolve_with_source("minimax_h3.dit", "self")
+    assert resolved.vdn_npu_eagle_qbmm_swiglu is eagle_swiglu
+    _write_artifact(tmp_path)
+    ckpt = VDNCheckpoint.from_path(tmp_path, head_dim=4)
+    config = _serving_config(
+        "ref2va",
+        parallel_config=SimpleNamespace(ulysses_degree=8),
+        diffusion_attention_config=attention,
+        enable_layerwise_offload=True,
+        quantization_config=DiffusionInt8Config(split_wide_npu=True, npu_eagle_nz=eagle_nz),
+    )
+    ckpt.check_serving_contract(partition="ref2va", od_config=config)
+
+
 def test_vdn_uses_only_target_video_from_mixed_native_packing():
     from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel

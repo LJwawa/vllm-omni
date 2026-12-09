@@ -2578,6 +2578,7 @@ class AttentionSpec:
     vdn_npu_sparsity: float | None = None
     vdn_npu_eagle_fused_pool: bool = False
     vdn_npu_eagle_fused_postprocess: bool = False
+    vdn_npu_eagle_qbmm_swiglu: bool = False
     vdn_npu_eagle_paged: bool = False
     vdn_npu_eagle_pack_backend: str | None = None
     vdn_npu_eagle_pack_q_view: bool = False
@@ -2591,6 +2592,7 @@ class AttentionSpec:
         for option in (
             "vdn_npu_eagle_fused_pool",
             "vdn_npu_eagle_fused_postprocess",
+            "vdn_npu_eagle_qbmm_swiglu",
             "vdn_npu_eagle_paged",
             "vdn_npu_eagle_pack_q_view",
             "vdn_npu_eagle_mask_stats",
@@ -2907,6 +2909,7 @@ class AttentionConfig:
             "vdn_npu_sparsity",
             "vdn_npu_eagle_fused_pool",
             "vdn_npu_eagle_fused_postprocess",
+            "vdn_npu_eagle_qbmm_swiglu",
             "vdn_npu_eagle_paged",
             "vdn_npu_eagle_pack_backend",
             "vdn_npu_eagle_pack_q_view",

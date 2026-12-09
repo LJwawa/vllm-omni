@@ -773,6 +773,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     )
 
         target_device = torch.device(load_device)
+        if getattr(self.quant_config, "npu_eagle_nz", False):
+            offload = resolve_offload(self.od_config)
+            if (
+                target_device.type != "npu"
+                or offload.strategy is not OffloadStrategy.LAYER_WISE
+                or not offload.offloads(DIT_COMPONENT)
+                or self.parallel_config.use_hsdp
+            ):
+                raise ValueError("npu_eagle_nz requires Ascend DiT layerwise offload with HSDP disabled")
 
         shared_group = self._get_shared_weight_group()
         if shared_group is not None:

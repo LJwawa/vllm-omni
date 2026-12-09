@@ -19,6 +19,7 @@ class EagleRestorePlan:
     # the packed BSA bank directly. Padding is beyond the end of this map.
     source: torch.Tensor
     verified: dict[tuple[int, int, int, tuple[int, ...] | None], bool] = field(default_factory=dict, compare=False)
+    sparse_gather: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -28,7 +29,9 @@ class EaglePackedOutput:
     plan: EagleRestorePlan
 
 
-def plan_eagle_restore(spans: Sequence[tuple[int, int, bool]], used: int, device: torch.device) -> EagleRestorePlan:
+def plan_eagle_restore(
+    spans: Sequence[tuple[int, int, bool]], used: int, device: torch.device, *, sparse_gather: bool = False
+) -> EagleRestorePlan:
     """Allocate an inverse ownership map from the execution order of the spans."""
     if not 0 < used < 2**31:
         raise ValueError("VDN Eagle restore requires a positive int32 row count")
@@ -50,7 +53,29 @@ def plan_eagle_restore(spans: Sequence[tuple[int, int, bool]], used: int, device
         else:
             source[start:stop] = torch.arange(sparse_offset, sparse_offset + count, dtype=torch.int32, device="cpu")
             sparse_offset += count
-    return EagleRestorePlan(source.to(device))
+    gather = source.clamp_min(0).to(device) if sparse_gather else None
+    return EagleRestorePlan(source.to(device), sparse_gather=gather)
+
+
+def restore_paged_eagle_gather(
+    attended: torch.Tensor,
+    dense_spans: Sequence[tuple[int, int]],
+    dense_outputs: Sequence[torch.Tensor],
+    plan: EagleRestorePlan,
+    gate: torch.Tensor | None,
+    total: int,
+) -> torch.Tensor:
+    """Gather sparse rows, write dense anchors back in place, then apply the gate."""
+    assert plan.sparse_gather is not None
+    output = attended.index_select(0, plan.sparse_gather)
+    for (start, stop), dense in zip(dense_spans, dense_outputs, strict=True):
+        output[start:stop].copy_(dense)
+    used = output.size(0)
+    if gate is not None:
+        output.mul_(gate[:used].unsqueeze(-1))
+    if used < total:
+        output = torch.cat((output, output.new_zeros((total - used, *output.shape[1:]))))
+    return output
 
 
 def restore_eagle_reference(

@@ -12,6 +12,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization.npu_packed_nz import pack_nz_weight
 
 from .base import OffloadBackend, OffloadConfig, run_cleanup_steps
 from .component_utils import (
@@ -70,7 +71,7 @@ class LayerwiseOffloadHook(ModelHook):
         self.copy_stream = stream or current_omni_platform.current_stream()
         self.pin_memory = pin_memory
 
-        # Per-block synchronization primitive: set after H2D copy completes.
+        # Signals when the next block's uploads and format conversions are ready.
         self._prefetch_done: current_omni_platform.Event | None = None
 
         # Backward link to the hook that is responsible for prefetching *this* block's weights
@@ -81,6 +82,8 @@ class LayerwiseOffloadHook(ModelHook):
         self.dtype_cpu_flattened_weights: dict[torch.dtype, torch.Tensor] = {}
         self.dtype_metadata: dict[torch.dtype, list[dict[str, Any]]] = {}
         self._materialization_probe = materialization_probe_tensor
+        self._nz_weight_names: frozenset[str] = frozenset()
+        self._nz_verified = False
 
     def initialize_hook(self, module: nn.Module) -> nn.Module:
         # This all happen during the hook instance being registered to hook registry;
@@ -94,6 +97,12 @@ class LayerwiseOffloadHook(ModelHook):
 
         self.next_block_parameters: dict[str, nn.Parameter] = dict(self.next_block.named_parameters())
         self.next_block_buffers: dict[str, torch.Tensor] = dict(self.next_block.named_buffers())
+        if self.device.type == "npu":
+            self._nz_weight_names = frozenset(
+                f"{name}.weight" if name else "weight"
+                for name, submodule in self.next_block.named_modules()
+                if getattr(submodule, "_npu_weight_nz_eligible", False)
+            )
 
         # Pre-allocate gpu tensors in a flattened way
         self.dtype_cpu_flattened_weights, self.dtype_metadata = LayerwiseOffloadHook._to_cpu(
@@ -154,6 +163,11 @@ class LayerwiseOffloadHook(ModelHook):
         """Check whether this block's parameters hold real data on device."""
         return self._materialization_probe is None or is_materialized_tensor(self._materialization_probe)
 
+    @staticmethod
+    def _tensor_view(flat: torch.Tensor, metadata: dict[str, Any]) -> torch.Tensor:
+        offset = metadata["offset"]
+        return flat[offset : offset + metadata["numel"]].as_strided(metadata["shape"], metadata["stride"])
+
     @torch.compiler.disable
     def prefetch_layer(self, non_blocking: bool = True) -> None:
         """Copy layer weights from CPU -> GPU.
@@ -167,44 +181,58 @@ class LayerwiseOffloadHook(ModelHook):
         layer_bufs = self.next_block_buffers
 
         evt = current_omni_platform.Event()
-        gpu_weights: dict[torch.dtype, torch.Tensor] = {}
+        bindings: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         with current_omni_platform.stream(self.copy_stream):
-            for dtype, cpu_weight in self.dtype_cpu_flattened_weights.items():
-                gpu_weight = torch.empty(cpu_weight.shape, dtype=dtype, device=self.device)
-                gpu_weight.copy_(cpu_weight, non_blocking=non_blocking)
-                gpu_weights[dtype] = gpu_weight
+            for dtype, ordered_metadata in self.dtype_metadata.items():
+                host_flat = self.dtype_cpu_flattened_weights[dtype]
+                cast_int8 = dtype == torch.int8 and bool(self._nz_weight_names)
+                if not cast_int8:
+                    device_flat = torch.empty(host_flat.shape, dtype=dtype, device=self.device)
+                    device_flat.copy_(host_flat, non_blocking=non_blocking)
 
+                for metadata in ordered_metadata:
+                    name = metadata["name"]
+                    target = layer_params[name] if name in layer_params else layer_bufs[name]
+                    if cast_int8:
+                        # The format cast needs a standalone ND descriptor.
+                        host_value = self._tensor_view(host_flat, metadata)
+                        value = torch.empty_strided(
+                            host_value.shape, host_value.stride(), dtype=dtype, device=self.device
+                        )
+                        value.copy_(host_value, non_blocking=non_blocking)
+                        if name in self._nz_weight_names:
+                            value = pack_nz_weight(value)
+                    else:
+                        value = self._tensor_view(device_flat, metadata)
+                    bindings.append((target, value))
             evt.record(self.copy_stream)
 
-        for dtype, ordered_metadata in self.dtype_metadata.items():
-            # ordered_metadata: list[dict[str, Any]]
-            gpu_weight = gpu_weights[dtype]
-
-            for metadata in ordered_metadata:
-                target_name = metadata["name"]
-                target_param_or_buf = (
-                    layer_params[target_name] if target_name in layer_params else layer_bufs[target_name]
-                )
-
-                set_tensor_storage(
-                    target_param_or_buf,
-                    torch.as_strided(
-                        gpu_weight[metadata["offset"] : metadata["offset"] + metadata["numel"]],
-                        size=metadata["shape"],
-                        stride=metadata["stride"],
-                    ),
-                )
-
+        for target, value in bindings:
+            set_tensor_storage(target, value)
         self._prefetch_done = evt
+        if self._nz_weight_names and self.device.type == "npu" and not self._nz_verified:
+            from torch_npu import get_npu_format
+
+            for name in self._nz_weight_names:
+                if get_npu_format(layer_params[name]) != 29:
+                    raise RuntimeError(f"Layerwise offload did not preserve the NZ descriptor for {name}")
+            self._nz_verified = True
+            logger.info_once("H3_WEIGHT_NZ_ACTUAL mode=cast format=29 weights_per_block=%d", len(self._nz_weight_names))
 
     @torch.compiler.disable
     def offload_layer(self) -> None:
         """Free GPU memory for layer by replacing tensors with empty placeholders.
         This function does not actually offload weights from GPU back to CPU.
         """
-        clear_block_storage(self.block_parameters, self.block_buffers, self._prefetch_done)
-        self._prefetch_done = None
+        producer = self._prev_hook
+        if producer is not None and producer._nz_weight_names:
+            clear_block_storage(self.block_parameters, self.block_buffers, producer._prefetch_done)
+            producer._prefetch_done = None
+        else:
+            clear_block_storage(self.block_parameters, self.block_buffers, self._prefetch_done)
+            if not self._nz_weight_names:
+                self._prefetch_done = None
 
     @torch.compiler.disable
     def restore_next_block(self) -> None:
@@ -212,11 +240,7 @@ class LayerwiseOffloadHook(ModelHook):
         for dtype, ordered_metadata in self.dtype_metadata.items():
             flat = self.dtype_cpu_flattened_weights[dtype]
             for metadata in ordered_metadata:
-                value = torch.as_strided(
-                    flat[metadata["offset"] : metadata["offset"] + metadata["numel"]],
-                    size=metadata["shape"],
-                    stride=metadata["stride"],
-                )
+                value = self._tensor_view(flat, metadata)
                 target_name = metadata["name"]
                 target = (
                     self.next_block_parameters[target_name]
@@ -229,8 +253,17 @@ class LayerwiseOffloadHook(ModelHook):
         # if the previous hook was skipped and the weights are not on device,
         # (e.g. by cache-dit block caching), ask the previous hook to
         # synchronously prefetch *this* block's weights before computation
-        if not self.is_materialized and self._prev_hook is not None:
-            self._prev_hook.prefetch_layer(non_blocking=False)
+        producer = self._prev_hook
+        if producer is not None:
+            if not self.is_materialized:
+                producer.prefetch_layer(non_blocking=False)
+            if producer._nz_weight_names and producer._prefetch_done is not None:
+                stream = current_omni_platform.current_stream()
+                stream.wait_event(producer._prefetch_done)
+                for tensor in chain(self.block_parameters.values(), self.block_buffers.values()):
+                    if tensor.numel():
+                        tensor.data.record_stream(stream)
+                producer._prefetch_done = None
 
         self.prefetch_layer(non_blocking=True)
 
@@ -471,6 +504,10 @@ class LayerWiseOffloadBackend(OffloadBackend):
             )
             self._dit_hooks.extend(block_hooks)
             self._hooked_dit_blocks.extend(blocks)
+
+            nz_blocks = sum(bool(hook._nz_weight_names) for hook in block_hooks)
+            if nz_blocks:
+                logger.info("H3_WEIGHT_NZ_ENABLED mode=cast blocks=%d", nz_blocks)
 
             # The last block owns block zero's host backing. Materialize block
             # zero once; later denoising iterations prefetch it from the ring.

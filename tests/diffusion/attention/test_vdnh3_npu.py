@@ -614,7 +614,11 @@ def _paged_window_inputs(device):
 @pytest.mark.cpu
 @pytest.mark.parametrize("sparsity", [0.0, 0.8])
 @pytest.mark.parametrize("fused_postprocess", [False, True])
-def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch, sparsity, fused_postprocess):
+@pytest.mark.parametrize("restore_backend", ["triton", "gather"])
+def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(
+    monkeypatch, sparsity, fused_postprocess, restore_backend
+):
+    monkeypatch.setenv("H3_VDN_EAGLE_POSTPROCESS", restore_backend)
     window, (q, k, v) = _paged_window_inputs(torch.device("cpu"))
     q = q.contiguous()
     plan = vdnh3_npu._eagle_preprocess_plan(window, q.device, True)
@@ -643,6 +647,9 @@ def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch,
     monkeypatch.setattr(vdnh3_npu, "_flash_window_attention", flash)
     log = Mock()
     monkeypatch.setattr(vdnh3_npu.logger, "info", log)
+    calls = Mock()
+    calls.attach_mock(paged, "paged")
+    calls.attach_mock(flash, "flash")
     with vdnh3_npu.log_eagle_engagement(1):
         actual = vdnh3_npu.vdn_window_attention_npu(
             q,
@@ -657,7 +664,7 @@ def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch,
             vdn_softmax_gate=gate,
             eagle_pack_q_view=True,
         )
-    assert json.loads(log.call_args.args[1]) == {
+    expected = {
         "denoise_steps": 1,
         "pack": 1,
         "pool": int(bool(sparsity)),
@@ -665,9 +672,13 @@ def test_paged_eagle_uses_one_shared_bank_and_restores_grouped_jobs(monkeypatch,
         "select": int(bool(sparsity)),
         "paged_bsa": 1,
         "per_window_bsa": 0,
-        "restore": int(fused_postprocess),
+        "restore": int(fused_postprocess or restore_backend == "gather"),
         "paged_fallback": 0,
     }
+    if restore_backend == "gather":
+        expected["gather_restore"] = 1
+        assert [call[0] for call in calls.mock_calls] == ["flash", "flash", "paged"]
+    assert json.loads(log.call_args.args[1]) == expected
     assert paged.call_count == 1 and flash.call_count == 2 and eager.call_count == 0
     assert [call.args[0].shape[1] for call in flash.call_args_list] == [window.tokens_per_frame] * 2
     kwargs = paged.call_args.kwargs

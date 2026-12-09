@@ -25,6 +25,7 @@ from vllm_omni.diffusion.attention.ops.vdn_eagle_postprocess import (
     plan_eagle_restore,
     postprocess_eagle,
     restore_eagle_reference,
+    restore_paged_eagle_gather,
 )
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import BLOCK_SIZE as _EAGLE_BLOCK_SIZE
 from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
@@ -94,7 +95,9 @@ atexit.register(_eagle_preprocess_plan.cache_clear)
 
 
 @lru_cache(maxsize=16)
-def _eagle_restore_plan(window: VDNLayout, device: torch.device, packed_jobs: tuple[int, ...] = ()) -> EagleRestorePlan:
+def _eagle_restore_plan(
+    window: VDNLayout, device: torch.device, packed_jobs: tuple[int, ...] = (), sparse_gather: bool = False
+) -> EagleRestorePlan:
     windows = window_plan(window, torch.device("cpu"), paged=bool(packed_jobs))
     if packed_jobs:
         # Sparse output follows the same grouped job order as the packed Q,
@@ -103,7 +106,7 @@ def _eagle_restore_plan(window: VDNLayout, device: torch.device, packed_jobs: tu
         spans.extend((windows[job][0], windows[job][1], False) for job in packed_jobs)
     else:
         spans = [(start, stop, indices is None) for start, stop, indices in windows]
-    return plan_eagle_restore(spans, window.used, device)
+    return plan_eagle_restore(spans, window.used, device, sparse_gather=sparse_gather)
 
 
 atexit.register(_eagle_restore_plan.cache_clear)
@@ -260,6 +263,7 @@ def _eagle_preprocess_masks(
             tuple(plan.groups), tuple(plan.full_groups), plan.protection.size(0), sparsity, q_pool.device
         )
         scores = triton_eagle_grouped_score(q_pool, k_pool, plan, jobs, scale)
+        _record_eagle_engagement("triton_score")
     else:
         score_key_pages = plan.score_key_pages if gather_once else None
         scores = eagle_grouped_score(
@@ -267,6 +271,7 @@ def _eagle_preprocess_masks(
         )
     if supported and fused_select:
         masks, counts = triton_eagle_select(scores, plan, heads, sparsity, mask_stats)
+        _record_eagle_engagement("triton_select")
     else:
         masks, counts = eagle_select_mask(
             scores,
@@ -348,6 +353,21 @@ def _paged_eagle_window(
     mask_stats: bool,
     score_gather_once: bool,
 ) -> torch.Tensor:
+    use_gather = os.getenv("H3_VDN_EAGLE_POSTPROCESS") == "gather"
+    dense_spans = [
+        (start, stop)
+        for start, stop, indices in window_plan(window, torch.device("cpu"), paged=True)
+        if indices is None
+    ]
+
+    def dense_attention():
+        return [
+            _flash_window_attention(query[:, start:stop], key, value, scale).squeeze(0)
+            for start, stop in dense_spans
+        ]
+
+    if use_gather:
+        dense_outputs = dense_attention()
     q_packed, k_bank, v_bank = _pack_eagle_plan(
         query[0, : window.used], key[0], value[0], plan, pack_backend, pack_q_view, kv_head_major=True
     )
@@ -374,13 +394,17 @@ def _paged_eagle_window(
         actual_seq_lengths_kv=list(plan.key_lengths),
     )
     _record_eagle_engagement("paged_bsa")
-    dense_outputs = [
-        _flash_window_attention(query[:, start:stop], key, value, scale).squeeze(0)
-        for start, stop, indices in window_plan(window, torch.device("cpu"), paged=True)
-        if indices is None
-    ]
+    restore_plan = _eagle_restore_plan(window, query.device, tuple(plan.windows), use_gather)
+    if use_gather:
+        gate = softmax_gate if fused_postprocess else None
+        output = restore_paged_eagle_gather(
+            attended, dense_spans, dense_outputs, restore_plan, gate, query.shape[1]
+        )
+        _record_eagle_engagement("restore", "gather_restore")
+        return output.unsqueeze(0)
+
+    dense_outputs = dense_attention()
     dense = torch.cat(dense_outputs) if dense_outputs else attended[:0]
-    restore_plan = _eagle_restore_plan(window, query.device, tuple(plan.windows))
     if fused_postprocess:
         output = postprocess_eagle(EaglePackedOutput(attended, dense, restore_plan), softmax_gate, query.shape[1])
         _record_eagle_engagement("restore")

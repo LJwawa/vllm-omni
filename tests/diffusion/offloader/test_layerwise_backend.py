@@ -171,6 +171,40 @@ class TestLayerwiseOffloadHook:
         assert next_block.weight.stride() == expected_stride
         assert torch.equal(next_block.weight, expected)
 
+    def test_nz_prefetch_casts_only_eligible_weights_and_preserves_host_master(
+        self, monkeypatch, patched_offload_runtime
+    ):
+        nz = nn.Module()
+        nz.weight = nn.Parameter(torch.arange(12, dtype=torch.int8).reshape(3, 4), requires_grad=False)
+        nz._npu_weight_nz_eligible = True
+        blocks = nn.ModuleList([nn.ModuleDict({"proj": nz}), nn.ModuleDict({"proj": nn.Module()})])
+        blocks[1]["proj"].weight = nn.Parameter(torch.ones(2, 2, dtype=torch.int8), requires_grad=False)
+        nz.register_buffer("scale", torch.ones(4))
+        master = nz.weight.detach().clone()
+        cast = Mock(side_effect=lambda weight: weight + 1)
+        monkeypatch.setattr(layerwise_backend_module, "pack_nz_weight", cast)
+        record = Mock()
+        monkeypatch.setattr(torch.Tensor, "record_stream", record)
+        hooks = layerwise_backend_module._install_layerwise_hook_group(
+            blocks, SimpleNamespace(type="npu"), DummyStream(), pin_memory=False
+        )
+        producer, consumer = hooks
+        producer.device = consumer.device = torch.device("cpu")
+
+        assert all(not hook.is_materialized for hook in hooks)
+        for expected_casts in (1, 2):
+            consumer.pre_forward(blocks[0])
+            assert cast.call_count == expected_casts
+            torch.testing.assert_close(cast.call_args.args[0], master)
+            torch.testing.assert_close(nz.weight, master + 1)
+            torch.testing.assert_close(nz.scale, torch.ones(4))
+            assert record.call_count == expected_casts * 2
+            consumer.offload_layer()
+            assert nz.weight.numel() == 0
+
+        producer.restore_next_block()
+        torch.testing.assert_close(nz.weight, master)
+
 
 class _MultiBlockModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["transformer_blocks", "single_transformer_blocks"]

@@ -1772,7 +1772,11 @@ class MiniMaxH3Pipeline(
         if self._vdn is not None and k5_names is None:
             self._vdn.validate(transformer_loaded, self.transformer.vdn_parameter_names())
             if self.parallel_config.ulysses_degree == 8:
-                self._vdn.validate_usp8_weights(self.transformer)
+                quant = self.od_config.quantization_config
+                self._vdn.validate_usp8_weights(
+                    self.transformer,
+                    eagle_nz=bool(getattr(quant, "npu_eagle_nz", False)),
+                )
         if self._fasth3 is not None:
             # load_weights only warns on a parameter the model does not have, so
             # close the adapter against what the DiT actually consumed.

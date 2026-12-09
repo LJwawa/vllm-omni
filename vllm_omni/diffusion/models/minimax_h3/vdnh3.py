@@ -326,7 +326,7 @@ class VDNCheckpoint:
             if getattr(parallel, "ulysses_mode", "strict") != "strict":
                 raise ValueError("VDN USP8 requires strict Ulysses")
             if getattr(parallel, "use_hsdp", False):
-                raise ValueError("VDN USP8 uses rank-local offload and requires HSDP to be disabled")
+                raise ValueError("VDN USP8 requires HSDP to be disabled")
             quant = getattr(od_config, "quantization_config", None)
             if (
                 not isinstance(quant, DiffusionInt8Config)
@@ -352,8 +352,8 @@ class VDNCheckpoint:
         self.supported_tasks = _PARTITION_TASKS[partition]
 
     @staticmethod
-    def validate_usp8_weights(transformer: MiniMaxH3DiTModel) -> None:
-        """Check that the canonical loader produced host-backed W8A8 blocks."""
+    def validate_usp8_weights(transformer: MiniMaxH3DiTModel, *, eagle_nz: bool) -> None:
+        """Check that the canonical loader produced CPU-backed W8A8 blocks."""
         for i, block in enumerate(transformer.blocks):
             for path in ("adaln_proj.linear", "attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"):
                 projection = block.get_submodule(path)
@@ -362,7 +362,16 @@ class VDNCheckpoint:
                     raise RuntimeError(f"VDN USP8 requires loaded W8A8 weights and scale for blocks.{i}.{path}")
                 if projection.weight.device.type != "cpu" or scale.device.type != "cpu":
                     raise RuntimeError(f"VDN USP8 needs blocks.{i}.{path} returned to host after online quantization")
-        logger.info("VDN USP8 loaded %d fused blocks with host-backed W8A8 weights", len(transformer.blocks))
+                if eagle_nz and path != "adaln_proj.linear":
+                    if not getattr(projection, "_npu_weight_nz_eligible", False):
+                        raise RuntimeError(f"VDN USP8 requires NZ-compatible weights for blocks.{i}.{path}")
+        fused_fc1 = sum(bool(getattr(block.mlp.fc1, "_npu_eagle_swiglu_ready", False)) for block in transformer.blocks)
+        logger.info(
+            "VDN USP8 loaded %d blocks with CPU-backed ND W8A8 weights (NZ prefetch=%s, fused FC1 blocks=%d)",
+            len(transformer.blocks),
+            eagle_nz,
+            fused_fc1,
+        )
 
     def check_request(self, sampling: OmniDiffusionSamplingParams, task: str) -> None:
         if task not in self.supported_tasks:

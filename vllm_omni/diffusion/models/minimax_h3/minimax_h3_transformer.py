@@ -47,7 +47,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .controlnet import MiniMaxH3ControlNet
-from .fasth3 import _resolve_native_target
+from .fasth3 import _resolve_dit_attention_spec, _resolve_native_target
 from .minimax_h3_blocks import (
     _BF16_DTYPE,
     _FP32_DTYPE,
@@ -1030,6 +1030,10 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )
+        if getattr(quant_config, "npu_eagle_nz", False):
+            for name, module in self.blocks.named_modules():
+                if not name.endswith("adaln_proj.linear") and getattr(module, "quant_method", None) is not None:
+                    module._npu_eagle_nz = True
         self._mark_missing_params_required()
 
     def enable_vsa_gates(
@@ -1080,8 +1084,16 @@ class MiniMaxH3DiTModel(nn.Module):
 
         The token refiner attends over text only and stays dense.
         """
+        spec = _resolve_dit_attention_spec(self.od_config)
+        eagle_swiglu = getattr(spec, "vdn_npu_eagle_qbmm_swiglu", False)
+        tp_size = get_tensor_model_parallel_world_size() if eagle_swiglu else 1
         for block in self.blocks:
             block.attn.enable_vdn(config)
+            if eagle_swiglu:
+                if tp_size == 1:
+                    block.mlp.fc1._npu_eagle_swiglu = True
+                else:
+                    block.mlp.fc1._npu_eagle_swiglu_fallback = "requires TP1"
         self.vdn_config = config
         self._mark_missing_params_required()
 

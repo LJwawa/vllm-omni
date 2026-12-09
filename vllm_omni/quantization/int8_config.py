@@ -176,11 +176,13 @@ class DiffusionInt8Config(QuantizationConfig):
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
         split_wide_npu: bool = False,
+        npu_eagle_nz: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
         self.split_wide_npu = split_wide_npu
+        self.npu_eagle_nz = npu_eagle_nz
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -222,6 +224,7 @@ class DiffusionInt8Config(QuantizationConfig):
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
             split_wide_npu=cls.get_from_keys_or(config, ["split_wide_npu"], False),
+            npu_eagle_nz=cls.get_from_keys_or(config, ["npu_eagle_nz"], False),
         )
 
     def get_quant_method(
@@ -529,8 +532,40 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         return packed
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if self._prepare_eagle_swiglu(layer, layer.weight, layer.weight_scale):
+            return
         layer.weight.data = self._pack_weight(layer.weight.data)
         layer.weight_scale.data = layer.weight_scale.data.squeeze()
+
+    def _prepare_eagle_swiglu(self, layer: Module, weight: torch.Tensor, scale: torch.Tensor) -> bool:
+        use_nz = getattr(layer, "_npu_eagle_nz", False)
+        use_swiglu = getattr(layer, "_npu_eagle_swiglu", False)
+        if not (use_nz or use_swiglu) or weight.device.type != "npu" or weight.dtype != torch.int8:
+            return False
+
+        out, width = weight.shape
+        nz_eligible = use_nz and min(out, width) > 1 and out <= NPU_QUANT_MATMUL_MAX_OUT_FEATURES
+        layer._npu_weight_nz_eligible = nz_eligible
+        if not use_swiglu:
+            return False
+        if (
+            layer.bias is not None
+            or not 0 < out <= NPU_QUANT_MATMUL_MAX_OUT_FEATURES
+            or out % (32 if nz_eligible else 2)
+            or scale.numel() != out
+        ):
+            layer._npu_eagle_swiglu_fallback = f"unsupported FC1 shape K={width}, N={out}, bias or channel scale"
+            return False
+
+        from vllm_omni.diffusion.models.minimax_h3.vdn_eagle_qbmm import eagle_swiglu
+
+        eagle_swiglu()
+        # Keep the host master in ND. MindIE-SD expects [N, K] and transpose_x2=True
+        # for NZ SwiGLU, so retain the same logical orientation for the ND control.
+        replace_parameter(layer, "weight", weight.contiguous())
+        replace_parameter(layer, "weight_scale", scale.reshape(-1).float().contiguous())
+        layer._npu_eagle_swiglu_ready = True
+        return True
 
     def apply(
         self,
@@ -561,9 +596,10 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
                 )
             return torch.cat(outputs, dim=-1).reshape(*ori_shape[:-1], out)
 
+        weight = layer.weight.t() if getattr(layer, "_npu_eagle_swiglu_ready", False) else layer.weight
         output = torch_npu.npu_quant_matmul(
             quantized_x,
-            layer.weight,
+            weight,
             layer.weight_scale,
             bias=bias,
             pertoken_scale=pertoken_scale,
@@ -640,11 +676,9 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         weight = layer.weight
         qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
 
-        qweight = self._pack_weight(qweight)
-
-        # Update layer with new values.
-        replace_parameter(layer, "weight", qweight)
-        replace_parameter(layer, "weight_scale", weight_scale)
+        if not self._prepare_eagle_swiglu(layer, qweight, weight_scale):
+            replace_parameter(layer, "weight", self._pack_weight(qweight))
+            replace_parameter(layer, "weight_scale", weight_scale)
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True

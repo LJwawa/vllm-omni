@@ -756,6 +756,21 @@ class MiniMaxH3MLP(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        fallback = getattr(self.fc1, "_npu_eagle_swiglu_fallback", None)
+        if getattr(self.fc1, "_npu_eagle_swiglu_ready", False):
+            from .vdn_eagle_qbmm import run_eagle_qbmm_swiglu
+
+            if x.numel() == 0:
+                return x
+            if x.device.type == "npu" and x.dtype == torch.bfloat16 and not isinstance(self.fc1, BaseLayerWithLoRA):
+                return self.fc2(run_eagle_qbmm_swiglu(x, self.fc1.weight, self.fc1.weight_scale))[0]
+            fallback = "requires BF16 activations on NPU and a native FC1"
+        elif getattr(self.fc1, "_npu_eagle_swiglu", False):
+            fallback = fallback or "requires a prepared INT8 FC1 weight and per-channel scale"
+        if fallback is not None:
+            from .vdn_eagle_qbmm import record_eagle_qbmm_fallback
+
+            record_eagle_qbmm_fallback(fallback)
         if self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
