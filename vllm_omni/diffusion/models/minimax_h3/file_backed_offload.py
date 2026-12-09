@@ -15,9 +15,19 @@ from pathlib import Path
 from traceback import clear_frames
 
 import torch
-
-from frame_reduce_arrivals import enter_layer, mark
 from torch import nn
+
+try:
+    from frame_reduce_arrivals import enter_layer, mark
+except ModuleNotFoundError as exc:
+    if exc.name != "frame_reduce_arrivals":
+        raise
+
+    def enter_layer(index: int) -> None:
+        pass
+
+    def mark(name: str, **fields: object) -> None:
+        pass
 
 _CHECKPOINT_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I8": torch.int8}
 

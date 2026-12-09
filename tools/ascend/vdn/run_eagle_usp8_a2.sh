@@ -58,7 +58,7 @@ PY
 )
 
 args=(
-  vllm serve "$VDN_MODEL" --omni --trust-remote-code
+  vllm-omni serve "$VDN_MODEL" --omni --trust-remote-code
   --host "${VDN_HOST:-127.0.0.1}" --port "${VDN_PORT:-19085}"
   --task-type ref2va --lora-path "$VDN_ADAPTER" --dtype bfloat16 --enforce-eager
   --num-gpus 8 --usp 8 --ring 1 --tensor-parallel-size 1
