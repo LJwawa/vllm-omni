@@ -12,7 +12,9 @@ import torch
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 BLOCK_SIZE = 128
-_MAX_BLOCKS = 2048
+_MAX_BLOCKS = 2560
+# K5 Ref2VA can require 560 query blocks and 2,018 shared KV pages.
+_MAX_PAGED_BLOCKS = 2688
 _MAX_INDEXED_ROWS = 2**20
 # Applies per head, before allocating the padded protection and mask tensors.
 _MAX_MASK_CELLS = 2**20
@@ -103,6 +105,7 @@ def plan_eagle_preprocess(
     if not jobs or indexed_rows > _MAX_INDEXED_ROWS or jobs * qmax * kmax > _MAX_MASK_CELLS:
         return None
 
+    max_blocks = _MAX_PAGED_BLOCKS if paged else _MAX_BLOCKS
     pages: dict[tuple[int, ...], int] = {}
     page_ids_by_keys: dict[int, list[int]] = {}
     q_records, q_index, groups, window_data = [], [], [], []
@@ -130,7 +133,7 @@ def plan_eagle_preprocess(
                     rows = tuple(block.tolist())
                     page_ids.append(pages.setdefault(rows, len(pages)))
                 page_ids_by_keys[id(keys)] = page_ids
-            if len(q_records) + len(pages) > _MAX_BLOCKS:
+            if len(q_records) + len(pages) > max_blocks:
                 return None
             block_table[job_start, :kb] = torch.tensor(page_ids, dtype=torch.int32)
             if not full:
@@ -248,40 +251,39 @@ if HAS_TRITON:
         kv_head_major: tl.constexpr,
         grid_size: tl.constexpr,
         tile_rows: tl.constexpr,
-        tile_channels: tl.constexpr,
     ):
-        channel = tl.arange(0, tile_channels)
-        head, dim = channel // 128, channel % 128
-        for tile in range(tl.program_id(0), total_tiles, grid_size):
+        dim = tl.arange(0, 128)
+        lane = tl.arange(0, tile_rows)
+        # Each task owns one of the seven heads, keeping stores disjoint.
+        for task in range(tl.program_id(0), total_tiles * 7, grid_size):
+            tile, head = task // 7, task % 7
             if tile < q_tiles:
-                dest = tile * tile_rows + tl.arange(0, tile_rows)
-                row = tl.load(q_index + dest, dest < q_rows, other=-1)
+                dest = tile * tile_rows + lane
+                write = dest < q_rows
+                safe_dest = tl.where(write, dest, 0)
+                row = tl.load(q_index + safe_dest, write, other=-1)
                 valid = (row >= 0) & (row < source_rows)
                 safe = tl.where(valid, row, 0).to(tl.int64)
-                offset = safe[:, None] * q_stride_t + head[None, :] * q_stride_h + dim[None, :]
-                q_data = tl.load(query + offset, valid[:, None] & (head[None, :] < 7), other=0)
-                tl.store(
-                    q_out + dest[:, None] * 896 + channel[None, :],
-                    q_data,
-                    (dest[:, None] < q_rows) & (head[None, :] < 7),
-                )
+                offset = safe[:, None] * q_stride_t + head * q_stride_h + dim[None, :]
+                q_data = tl.load(query + offset, valid[:, None], other=0)
+                tl.store(q_out + (safe_dest[:, None] * 7 + head) * 128 + dim[None, :], q_data, write[:, None])
             else:
-                dest = (tile - q_tiles) * tile_rows + tl.arange(0, tile_rows)
-                row = tl.load(k_index + dest, dest < k_rows, other=-1)
+                dest = (tile - q_tiles) * tile_rows + lane
+                write = dest < k_rows
+                safe_dest = tl.where(write, dest, 0)
+                row = tl.load(k_index + safe_dest, write, other=-1)
                 valid = (row >= 0) & (row < source_rows)
                 safe = tl.where(valid, row, 0).to(tl.int64)
-                k_offset = safe[:, None] * k_stride_t + head[None, :] * k_stride_h + dim[None, :]
-                v_offset = safe[:, None] * v_stride_t + head[None, :] * v_stride_h + dim[None, :]
-                keep = valid[:, None] & (head[None, :] < 7)
-                k_data = tl.load(key + k_offset, keep, other=0)
-                v_data = tl.load(value + v_offset, keep, other=0)
+                k_offset = safe[:, None] * k_stride_t + head * k_stride_h + dim[None, :]
+                v_offset = safe[:, None] * v_stride_t + head * v_stride_h + dim[None, :]
+                k_data = tl.load(key + k_offset, valid[:, None], other=0)
+                v_data = tl.load(value + v_offset, valid[:, None], other=0)
                 if kv_head_major:
-                    dest_offset = head[None, :] * k_rows * 128 + dest[:, None] * 128 + dim[None, :]
+                    dest_offset = (head * k_rows + safe_dest[:, None]) * 128 + dim[None, :]
                 else:
-                    dest_offset = dest[:, None] * 896 + channel[None, :]
-                write = (dest[:, None] < k_rows) & (head[None, :] < 7)
-                tl.store(k_out + dest_offset, k_data, write)
-                tl.store(v_out + dest_offset, v_data, write)
+                    dest_offset = (safe_dest[:, None] * 7 + head) * 128 + dim[None, :]
+                tl.store(k_out + dest_offset, k_data, write[:, None])
+                tl.store(v_out + dest_offset, v_data, write[:, None])
 
     @triton.jit
     def _pool_eagle_tile(
@@ -409,9 +411,9 @@ def pack_eagle_qkv(
         packed_value = _gather_eagle_kv(value, safe, invalid, kv_head_major, transpose_first)
         return _gather_eagle_query(query, q_index), packed_key, packed_value
     q_out, k_out, v_out = _pack_shapes(query, key, value, q_index, k_index, kv_head_major)
-    tile_rows = 8
+    tile_rows = 32
     q_tiles, k_tiles = triton.cdiv(q_index.numel(), tile_rows), triton.cdiv(k_index.numel(), tile_rows)
-    grid = min(_VECTOR_CORES, q_tiles + k_tiles)
+    grid = min(_VECTOR_CORES, (q_tiles + k_tiles) * 7)
     _pack_eagle_qkv_kernel[(grid,)](
         query,
         key,
@@ -432,7 +434,6 @@ def pack_eagle_qkv(
         kv_head_major,
         grid,
         tile_rows,
-        1024,
     )
     return q_out, k_out, v_out
 
@@ -545,7 +546,7 @@ def _pool_shapes(
     )
 
 
-def _score_groups(groups: list[int]) -> Iterator[tuple[int, int, int, int, int, int]]:
+def _score_groups(groups: Sequence[int]) -> Iterator[tuple[int, int, int, int, int, int]]:
     return zip(*(iter(groups),) * 6, strict=True)
 
 

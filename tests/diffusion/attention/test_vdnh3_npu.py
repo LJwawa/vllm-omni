@@ -354,6 +354,50 @@ def test_eagle_pool_npu_matches_reference(monkeypatch, kv_head_major, backend, t
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_eagle_rf_kernels_preserve_bf16_scores_and_masks(monkeypatch):
+    from vllm.triton_utils import HAS_TRITON
+
+    from vllm_omni.diffusion.attention.ops.vdn_eagle_rf import (
+        eagle_rf_jobs,
+        triton_eagle_grouped_score,
+        triton_eagle_select,
+    )
+
+    pytest.importorskip("torch_npu")
+    if not HAS_TRITON:
+        pytest.skip("Triton Ascend is required")
+    device = torch.device("npu")
+    layout = VDNLayout(3604, 16, 40, 11, 18, 18, 2, 1, "both")
+    plan = vdnh3_npu._eagle_preprocess_plan(layout, device, paged=True)
+    assert plan is not None and plan.full_groups
+
+    rng = torch.Generator().manual_seed(11)
+    q_pool, k_pool = (
+        (torch.randn((blocks, 7, 128), generator=rng) / 10).to(device, torch.bfloat16)
+        for blocks in (len(plan.q_records), len(plan.k_records))
+    )
+    scale, sparsity = 128**-0.5, 0.8
+    jobs = eagle_rf_jobs(tuple(plan.groups), tuple(plan.full_groups), len(plan.windows), sparsity, device)
+    reference_scores = eagle_grouped_score(q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements)
+    scores = triton_eagle_grouped_score(q_pool, k_pool, plan, jobs, scale)
+    assert torch.equal(scores, reference_scores)
+
+    reference_mask, reference_counts = eagle_select_mask(
+        reference_scores, plan.protection, plan.groups, 7, sparsity, full_groups=plan.full_groups
+    )
+    mask, counts = triton_eagle_select(reference_scores, plan, 7, sparsity, True)
+    assert counts is not None and reference_counts is not None
+    assert torch.equal(mask, reference_mask)
+    assert torch.equal(counts, reference_counts)
+    monkeypatch.setattr(vdnh3_npu, "eagle_pool_blocks", lambda *_: (q_pool, k_pool))
+    for score_flag, select_flag in (("1", "0"), ("0", "1"), ("1", "1")):
+        monkeypatch.setenv("H3_VDN_EAGLE_RF_GROUPED_SCORE", score_flag)
+        monkeypatch.setenv("H3_VDN_EAGLE_RF_SELECT", select_flag)
+        selected = vdnh3_npu._eagle_preprocess_masks(q_pool, k_pool, plan, scale, sparsity, False)
+        assert torch.equal(selected, reference_mask)
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
 def test_profile_eagle_preprocessing_on_ref2va_geometry():
     if os.getenv("VLLM_TEST_VDN_G3_PROFILE") != "1":
         pytest.skip("Set VLLM_TEST_VDN_G3_PROFILE=1 to run the 768p shape A/B")
@@ -416,6 +460,27 @@ def test_profile_eagle_preprocessing_on_ref2va_geometry():
             f"{backend=} {q_view=} {gather_once=} pack p50={median(pack_times):.3f} ms p95={pack_times[-1]:.3f} ms "
             f"preprocess p50={median(total_times):.3f} ms p95={total_times[-1]:.3f} ms"
         )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("paged", "kv_pages", "mask_shape"), [(False, 1740, (15, 40, 279)), (True, 2018, (20, 40, 712))]
+)
+def test_eagle_shared_plan_covers_k5_ref2va_geometry(paged, kv_pages, mask_shape):
+    window = VDNLayout(91030, 0, 18454, 72, 24, 42, 5, 1, "both")
+    plan = vdnh3_npu._eagle_preprocess_plan(window, torch.device("cpu"), paged=paged)
+
+    assert plan is not None
+    assert len(plan.windows) == mask_shape[0]
+    assert (len(plan.q_records), len(plan.k_records)) == (560, kv_pages)
+    assert plan.protection.shape == mask_shape
+    if paged:
+        jobs = window_plan(window, torch.device("cpu"), paged=True)
+        assert [(start, stop) for start, stop, keys in jobs if keys is None] == [
+            window.frame_rows(0),
+            window.frame_rows(window.num_frames - 1),
+        ]
+        assert sum(plan.full_groups[1::4]) == 5
 
 
 @pytest.mark.cpu

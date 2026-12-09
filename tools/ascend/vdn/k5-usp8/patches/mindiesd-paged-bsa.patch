@@ -1,0 +1,1283 @@
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_api/aclnn_eagle_block_sparse_attention.cpp b/csrc/ops/eagle_block_sparse_attention/op_api/aclnn_eagle_block_sparse_attention.cpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_api/aclnn_eagle_block_sparse_attention.cpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_api/aclnn_eagle_block_sparse_attention.cpp
+@@ -123,13 +123,14 @@
+     }
+ 
+     // 验证KV layout
+-    if (kvLayout != "TND" && kvLayout != "BNSD" && qLayout != "BSND") {
+-        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "kvInputLayout only supports TND, BNSD or BSND, got %s.", kvLayout.c_str());
+-        return ACLNN_ERR_PARAM_INVALID;
+-    }
+-
+-    // 验证Q和KV格式一致性：两者必须相同
+-    if (qLayout != kvLayout) {
++    if (kvLayout != "TND" && kvLayout != "BNSD" && kvLayout != "BSND" && kvLayout != "NPSD") {
++        OP_LOGE(
++            ACLNN_ERR_PARAM_INVALID, "kvInputLayout only supports TND, BNSD, BSND or NPSD, got %s.", kvLayout.c_str());
++        return ACLNN_ERR_PARAM_INVALID;
++    }
++
++    // Paged physical KV bank uses TND Q with head-contiguous NPSD KV storage.
++    if (qLayout != kvLayout && !(qLayout == "TND" && kvLayout == "NPSD")) {
+         OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+             "The parameters qInputLayout and kvInputLayout must be consistent, but currently qInputLayout is %s "
+             "and kvInputLayout is %s.",
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_infershape.cpp b/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_infershape.cpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_infershape.cpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_infershape.cpp
+@@ -140,8 +140,7 @@
+         return ge::GRAPH_FAILED;
+     }
+ 
+-    // 验证Q和KV格式一致性：两者必须相同
+-    if (qLayout != kvLayout) {
++    if (qLayout != kvLayout && !(qLayout == "TND" && kvLayout == "NPSD")) {
+         OP_LOGE(context->GetNodeName(),
+             "The parameters qInputLayout and kvInputLayout must be consistent, but currently qInputLayout is %s "
+             "and kvInputLayout is %s.",
+@@ -150,23 +149,30 @@
+     }
+ 
+     // 验证KV layout
+-    if (kvLayout == "TND") {
++    if (kvLayout == "TND" || kvLayout == "NPSD") {
+         if (keyShape->GetDimNum() != TND_DIM_NUM || valueShape->GetDimNum() != TND_DIM_NUM) {
+-            OP_LOGE(context->GetNodeName(), "Layout TND, KV dims must be 3!");
+-            return ge::GRAPH_FAILED;
+-        }
+-
+-        // TND格式: [T, N, D]
+-        int64_t kvN = keyShape->GetDim(TND_DIM_N);
++            OP_LOGE(context->GetNodeName(), "Layout %s, KV dims must be 3!", kvLayout.c_str());
++            return ge::GRAPH_FAILED;
++        }
++
++        // TND: [T,N,D]; NPSD: [N,P*S,D].
++        auto kvHeadDim = kvLayout == "NPSD" ? TND_DIM_T : TND_DIM_N;
++        int64_t kvN = keyShape->GetDim(kvHeadDim);
+         int64_t kvD = keyShape->GetDim(TND_DIM_D);
+ 
+         if (*numKvHeadsPtr != 0 && kvN != *numKvHeadsPtr) {
+-            OP_LOGE(context->GetNodeName(), "KV heads mismatch in TND format: %ld != %ld", kvN, *numKvHeadsPtr);
++            OP_LOGE(context->GetNodeName(), "KV heads mismatch in %s format: %ld != %ld", kvLayout.c_str(), kvN,
++                *numKvHeadsPtr);
+             return ge::GRAPH_FAILED;
+         }
+ 
+         if (valueShape->GetDim(TND_DIM_D) != kvD) {
+-            OP_LOGE(context->GetNodeName(), "K and V head dimension mismatch in TND format");
++            OP_LOGE(context->GetNodeName(), "K and V head dimension mismatch");
++            return ge::GRAPH_FAILED;
++        }
++        if (kvLayout == "NPSD" &&
++            (valueShape->GetDim(kvHeadDim) != kvN || valueShape->GetDim(TND_DIM_N) != keyShape->GetDim(TND_DIM_N))) {
++            OP_LOGE(context->GetNodeName(), "K and V shape mismatch in NPSD format");
+             return ge::GRAPH_FAILED;
+         }
+     } else if (kvLayout == "BNSD") {
+@@ -220,7 +226,7 @@
+             return ge::GRAPH_FAILED;
+         }
+     } else {
+-        OP_LOGE(context->GetNodeName(), "Unsupported KV layout: %s. Only TND/BNSD/BSND format is supported.",
++        OP_LOGE(context->GetNodeName(), "Unsupported KV layout: %s. Only TND/NPSD/BNSD/BSND format is supported.",
+             kvInputLayoutPtr);
+         return ge::GRAPH_FAILED;
+     }
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.cpp b/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.cpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.cpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.cpp
+@@ -257,7 +257,7 @@
+ 
+ ge::graphStatus EagleBsaTiling::ValidateTNDSeqlenSum(gert::TilingContext *bsaContext) {
+     // 只在TND格式时进行校验
+-    if (qInputLayout_ != BSAQInputLayout::TND_Q || kvCacheLayout_ != BSAKvCacheLayout::TND_KV) {
++    if (qInputLayout_ != BSAQInputLayout::TND_Q) {
+         return ge::GRAPH_SUCCESS;
+     }
+ 
+@@ -279,7 +279,7 @@
+     }
+ 
+     // 校验kvseqlen之和是否等于KV的T
+-    if (sumKvSeqlen != totalTokensKv_) {
++    if (!pagedNpsd_ && sumKvSeqlen != totalTokensKv_) {
+         OP_LOGE(bsaContext->GetNodeName(),
+             "TND format validation failed: sum of kvseqlen across all batches (%ld) != KV T (%ld)", sumKvSeqlen,
+             totalTokensKv_);
+@@ -300,6 +300,13 @@
+     }
+     std::string qLayout(attrLayoutQ);
+     std::string kvLayout(attrLayoutKv);
++    if (qLayout == "TND" && kvLayout == "NPSD") {
++        qInputLayout_ = BSAQInputLayout::TND_Q;
++        // Reuse the head-contiguous BNSD kernel stride path. Storage is [N, P*S, D].
++        kvCacheLayout_ = BSAKvCacheLayout::BNSD_KV;
++        pagedNpsd_ = true;
++        return ge::GRAPH_SUCCESS;
++    }
+     auto it = inputLayoutMapQ2Kv.find(qLayout);
+     auto itRev = inputLayoutMapQ2Kv.find(kvLayout);
+     if (it == inputLayoutMapQ2Kv.end() || itRev == inputLayoutMapQ2Kv.end()) {
+@@ -401,17 +408,29 @@
+     if (queryShape->GetStorageShape().GetDimNum() != TND_DIM_NUM ||
+         keyShape->GetStorageShape().GetDimNum() != TND_DIM_NUM ||
+         valueShape->GetStorageShape().GetDimNum() != TND_DIM_NUM) {
+-        OP_LOGE(bsaContext->GetNodeName(), "Tensor query/key/value must have 3 dimensions when layout is 'TND'.");
+-        return ge::GRAPH_FAILED;
+-    }
++        OP_LOGE(
++            bsaContext->GetNodeName(), "Tensor query/key/value must have 3 dimensions for TND query and TND/NPSD KV.");
++        return ge::GRAPH_FAILED;
++    }
++    auto kvTokenDim = pagedNpsd_ ? TND_DIM_N : TND_DIM_T;
++    auto kvHeadDim = pagedNpsd_ ? TND_DIM_T : TND_DIM_N;
+     totalTokensT_ = queryShape->GetStorageShape().GetDim(TND_DIM_T);
+-    totalTokensKv_ = keyShape->GetStorageShape().GetDim(TND_DIM_T);
++    totalTokensKv_ = keyShape->GetStorageShape().GetDim(kvTokenDim);
+     numHeads_ = static_cast<uint32_t>(queryShape->GetStorageShape().GetDim(TND_DIM_N));
+-    auto kHeads = static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(TND_DIM_N));
+-    auto vHeads = static_cast<uint32_t>(valueShape->GetStorageShape().GetDim(TND_DIM_N));
++    auto kHeads = static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(kvHeadDim));
++    auto vHeads = static_cast<uint32_t>(valueShape->GetStorageShape().GetDim(kvHeadDim));
+     embeddingSize_ = static_cast<uint32_t>(queryShape->GetStorageShape().GetDim(TND_DIM_D));
+     auto embeddingSizeK = static_cast<uint32_t>(keyShape->GetStorageShape().GetDim(TND_DIM_D));
+     auto embeddingSizeV = static_cast<uint32_t>(valueShape->GetStorageShape().GetDim(TND_DIM_D));
++    if (pagedNpsd_) {
++        totalTokensKv_ = static_cast<uint32_t>(totalTokensKv_);
++        auto valueStorageSeqlen = static_cast<uint32_t>(valueShape->GetStorageShape().GetDim(kvTokenDim));
++        if (totalTokensKv_ == 0 || totalTokensKv_ != valueStorageSeqlen || totalTokensKv_ % blockSize_ != 0) {
++            OP_LOGE(
++                bsaContext->GetNodeName(), "NPSD key/value storage length must be equal, nonzero and block aligned.");
++            return ge::GRAPH_FAILED;
++        }
++    }
+     if (CheckQKVDimVal(bsaContext, kHeads, vHeads, embeddingSizeK, embeddingSizeV) != ge::GRAPH_SUCCESS) {
+         OP_LOGE(bsaContext->GetNodeName(), "Check query/key/value dim values failed.");
+         return ge::GRAPH_FAILED;
+@@ -671,8 +690,10 @@
+     uint32_t expectedMaxKVBlockNum = CeilDiv(maxKvSeqlen_, blockShapeY_);
+     std::string shapeDescription = "(batch, numHeads, maxQBlockNum, maxKVBlockNum)";
+ 
+-    if (blockSparseMaskBatch != batch_ || blockSparseMaskNumHeads != numHeads_ ||
+-        maxQBlockNum_ != expectedMaxQBlockNum || maxKvBlockNum_ != expectedMaxKVBlockNum) {
++    bool maskBlockShapeValid = pagedNpsd_
++        ? (maxQBlockNum_ >= expectedMaxQBlockNum && maxKvBlockNum_ >= expectedMaxKVBlockNum)
++        : (maxQBlockNum_ == expectedMaxQBlockNum && maxKvBlockNum_ == expectedMaxKVBlockNum);
++    if (blockSparseMaskBatch != batch_ || blockSparseMaskNumHeads != numHeads_ || !maskBlockShapeValid) {
+         OP_LOGE(bsaContext->GetNodeName(),
+             "The shape of blockSparseMask must be consistent with %s. The expected shape is (%u, %u, %u, %u), but "
+             "the current shape is (%u, %u, %u, %u).",
+@@ -713,6 +734,10 @@
+     if (CheckSparsePattern(bsaContext, defaultShape) != ge::GRAPH_SUCCESS) {
+         return ge::GRAPH_FAILED;
+     }
++    if (pagedNpsd_ && blockShapeY_ != blockSize_) {
++        OP_LOGE(bsaContext->GetNodeName(), "NPSD paged KV requires blockShapeY=128.");
++        return ge::GRAPH_FAILED;
++    }
+     // V3 新增:mxfp4 要求 blockShapeX 为 64 的倍数
+     if (IsMxfp4Quant(quantMode_) && blockShapeX_ % 64 != 0) {
+         OP_LOGE(
+@@ -739,8 +764,27 @@
+ 
+ ge::graphStatus EagleBsaTiling::ParseBlockTable(gert::TilingContext *bsaContext) {
+     const auto *blockTableTensor = bsaContext->GetOptionalInputTensor(BLOCK_TABLE_INDEX);
+-    if (blockTableTensor != nullptr) {
+-        OP_LOGE(bsaContext->GetNodeName(), "Paged cache is NOT YET supported, therefore blockTable should be nullptr.");
++    if (pagedNpsd_ != (blockTableTensor != nullptr)) {
++        OP_LOGE(bsaContext->GetNodeName(), "blockTable must be set only for kvInputLayout=NPSD.");
++        return ge::GRAPH_FAILED;
++    }
++    if (blockTableTensor == nullptr) {
++        return ge::GRAPH_SUCCESS;
++    }
++    auto blockTableDesc = bsaContext->GetOptionalInputDesc(BLOCK_TABLE_INDEX);
++    auto blockTableShape = bsaContext->GetOptionalInputShape(BLOCK_TABLE_INDEX);
++    if (blockTableDesc == nullptr || blockTableShape == nullptr || blockTableDesc->GetDataType() != ge::DT_INT32 ||
++        blockTableShape->GetStorageShape().GetDimNum() != 2) {
++        OP_LOGE(bsaContext->GetNodeName(), "blockTable must be a 2D INT32 tensor.");
++        return ge::GRAPH_FAILED;
++    }
++    auto tableBatch = static_cast<uint32_t>(blockTableShape->GetStorageShape().GetDim(DIM_0));
++    maxNumBlocksPerBatch_ = static_cast<uint32_t>(blockTableShape->GetStorageShape().GetDim(DIM_1));
++    auto requiredBlocks = CeilDiv(maxKvSeqlen_, blockSize_);
++    if (tableBatch != batch_ || maxNumBlocksPerBatch_ < requiredBlocks) {
++        OP_LOGE(bsaContext->GetNodeName(),
++            "blockTable shape must cover [batch,maxLogicalBlocks], got [%u,%u], need [%u,%u].", tableBatch,
++            maxNumBlocksPerBatch_, batch_, requiredBlocks);
+         return ge::GRAPH_FAILED;
+     }
+     return ge::GRAPH_SUCCESS;
+@@ -993,10 +1037,8 @@
+     }
+     // reserved yet non-configurable attrs
+     int64_t blockSize = *attrs->GetAttrPointer<int64_t>(BLOCK_SIZE_INDEX);
+-    if (blockSize != 0) {
+-        OP_LOGE(bsaContext->GetNodeName(),
+-            "Since paged cache is not yet supported, "
+-            "blocksize must be 0, but got %ld.",
++    if (blockSize != (pagedNpsd_ ? blockSize_ : 0)) {
++        OP_LOGE(bsaContext->GetNodeName(), "blockSize must be 128 for NPSD paged KV and 0 otherwise, but got %ld.",
+             blockSize);
+         return ge::GRAPH_FAILED;
+     }
+@@ -1019,6 +1061,11 @@
+         softmaxLseFlag_ = false;
+     } else {
+         OP_LOGE(bsaContext->GetNodeName(), "Attr softmaxLseFlag must be 0 or 1, but got: %ld.", *softmaxLsePtr);
++        return ge::GRAPH_FAILED;
++    }
++
++    if (pagedNpsd_ && (innerPrecise_ != EagleBsaInnerCalcPrec::ALL_HIGH || softmaxLseFlag_)) {
++        OP_LOGE(bsaContext->GetNodeName(), "NPSD paged KV requires innerPrecise=0 and softmaxLseFlag=0.");
+         return ge::GRAPH_FAILED;
+     }
+ 
+@@ -1286,6 +1333,7 @@
+     tilingData_->set_queryLayout(static_cast<uint32_t>(qInputLayout_));
+     tilingData_->set_maxQSeqlen(maxQSeqlen_);
+     tilingData_->set_maxKvSeqlen(maxKvSeqlen_);
++    tilingData_->set_kvStorageSeqlen(pagedNpsd_ ? static_cast<uint32_t>(totalTokensKv_) : maxKvSeqlen_);
+ 
+     // BNSD/BSND格式下当actualSeqLengths为nullptr时，使用maxQSeqlen和maxKvSeqlen作为统一值
+     tilingData_->set_useUniformQSeqlen(useUniformQSeqlen_ ? 1 : 0);
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.h b/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.h
+--- a/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.h
++++ b/csrc/ops/eagle_block_sparse_attention/op_host/eagle_block_sparse_attention_tiling.h
+@@ -98,6 +98,7 @@
+ TILING_DATA_FIELD_DEF(uint32_t, maxQSeqlen); // BNSD/BSND格式Q的S维度，或统一的qseqlen值
+ // 当actualSeqLengthsKv为nullptr时，maxKvSeqlen也用作统一的kvseqlen值
+ TILING_DATA_FIELD_DEF(uint32_t, maxKvSeqlen); // BNSD/BSND格式KV的S维度，或统一的kvseqlen值
++TILING_DATA_FIELD_DEF(uint32_t, kvStorageSeqlen); // paged NPSD 每个head的物理KV token数
+ TILING_DATA_FIELD_DEF(uint32_t, useUniformQSeqlen); // 是否使用统一的qseqlen值（1=是，0=否）
+ TILING_DATA_FIELD_DEF(uint32_t, useUniformKvSeqlen); // 是否使用统一的kvseqlen值（1=是，0=否）
+ 
+@@ -272,8 +273,9 @@
+     uint32_t maxQSeqlen_ = 0; // BNSD/BSND格式Q的S维度
+     uint32_t maxKvSeqlen_ = 0; // BNSD/BSND格式KV的S维度
+     int64_t totalTokensT_ = 0; // TND格式Q的第一维（T维度，总token数）
+-    int64_t totalTokensKv_ = 0; // TND格式KV的第一维（T维度，总token数）
++    int64_t totalTokensKv_ = 0; // TND总token数或NPSD每个head的物理token数
+     uint32_t btKvTokens_ = 0; // [TND mxfp4] BTkv = sum_b CeilDiv(S2_b, 64), V-scale TND dim0(ParseSeqlensInTND 累加)
++    bool pagedNpsd_ = false;
+ 
+     // mask2idx tile info
+     uint32_t xBlockNumAligned_;
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_pv.hpp b/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_pv.hpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_pv.hpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_pv.hpp
+@@ -116,9 +116,10 @@
+     __aicore__ inline ~BlockMmad() {}
+ 
+ #if BSA_ENABLE_V_DOUBLE_BUFFER
+-    __aicore__ inline void loadVTile(AscendC::GlobalTensor<ElementB> gB, AscendC::GlobalTensor<int32_t> gSelectIdx,
+-        LayoutB layoutB, uint32_t bufferIdx, uint32_t kTileOffset, uint32_t kActual, uint32_t nIdx, uint32_t blockSize,
+-        uint32_t kvSeqlen, uint32_t strideKV, uint32_t y, uint32_t selectNum, uint32_t kvYBlockNum, uint32_t embed) {
++    __aicore__ inline void loadVTile(AscendC::GlobalTensor<ElementB> gB, AscendC::GlobalTensor<int32_t> gBlockTable,
++        AscendC::GlobalTensor<int32_t> gSelectIdx, LayoutB layoutB, uint32_t bufferIdx, uint32_t kTileOffset,
++        uint32_t kActual, uint32_t nIdx, uint32_t blockSize, uint32_t kvSeqlen, uint32_t kvStorageSeqlen,
++        uint32_t strideKV, uint32_t y, uint32_t selectNum, uint32_t kvYBlockNum, uint32_t embed) {
+         uint32_t vEventId = V_EVENT_ID_BASE + bufferIdx;
+         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(vEventId);
+ 
+@@ -127,11 +128,12 @@
+         uint32_t stackOffset = nIdx * blockSize + kTileOffset; //逻辑序列的绝对偏移
+         uint32_t currentSelectYIdx = stackOffset / y; //落在第几个 selectIdx
+         uint32_t currentYoffset = stackOffset % y; //块内偏移
+-        uint32_t currentYIdx = gSelectIdx.GetValue(currentSelectYIdx); // 逻辑块 -> 物理KV块
+-        uint32_t offsetInKV = currentYIdx * y + currentYoffset; //物理KV张量内的行号
++        uint32_t currentYIdx = gSelectIdx.GetValue(currentSelectYIdx);
++        uint32_t physicalYIdx = PAGED_CACHE_FLAG_ ? gBlockTable.GetValue(currentYIdx) : currentYIdx;
++        uint32_t offsetInKV = physicalYIdx * y + currentYoffset;
+ 
+         while (processSize < kActual && currentSelectYIdx < selectNum && currentYIdx < kvYBlockNum &&
+-            offsetInKV < kvSeqlen) {
++            offsetInKV < kvStorageSeqlen) {
+             uint32_t yActual =
+                 (currentSelectYIdx == selectNum - 1 && currentYIdx == kvYBlockNum - 1 && kvSeqlen % y != 0)
+                 ? (kvSeqlen - y * currentYIdx)
+@@ -157,7 +159,8 @@
+                 }
+                 currentYoffset = 0;
+                 currentYIdx = gSelectIdx.GetValue(currentSelectYIdx);
+-                offsetInKV = currentYIdx * y;
++                physicalYIdx = PAGED_CACHE_FLAG_ ? gBlockTable.GetValue(currentYIdx) : currentYIdx;
++                offsetInKV = physicalYIdx * y;
+             }
+         }
+ 
+@@ -190,7 +193,7 @@
+         AscendC::GlobalTensor<int32_t> gSelectIdx, LayoutA layoutA, LayoutB layoutB, LayoutC layoutC,
+         GemmCoord actualOriShape, uint32_t &nIdx, uint32_t &nLoop, uint32_t &blockSize, uint32_t kvSeqlen,
+         uint32_t strideKV, uint32_t blockStackNum, Arch::CrossCoreFlag softmaxFlag, uint32_t &y, uint32_t &selectNum,
+-        uint32_t &kvYBlockNum) {
++        uint32_t &kvYBlockNum, uint32_t kvStorageSeqlen) {
+         uint32_t rowNum = actualOriShape[0];
+         uint32_t embed = actualOriShape[1];
+         uint32_t stackSeqTile = actualOriShape[2];
+@@ -199,8 +202,8 @@
+         uint32_t firstKActual = min(stackSeqTile, L1TileShape::K);
+ 
+         // V0 can be loaded while the vector core is still producing P.
+-        loadVTile(gB, gSelectIdx, layoutB, 0, 0, firstKActual, nIdx, blockSize, kvSeqlen, strideKV, y, selectNum,
+-            kvYBlockNum, embed);
++        loadVTile(gB, gBlockTable, gSelectIdx, layoutB, 0, 0, firstKActual, nIdx, blockSize, kvSeqlen, kvStorageSeqlen,
++            strideKV, y, selectNum, kvYBlockNum, embed);
+ 
+         Arch::CrossCoreWaitFlag(softmaxFlag);
+ 
+@@ -212,8 +215,8 @@
+ 
+             // The regular A2 kernel supplies at most one M tile. Keep the generic loop correct if that changes.
+             if (mL1Idx > 0) {
+-                loadVTile(gB, gSelectIdx, layoutB, 0, 0, firstKActual, nIdx, blockSize, kvSeqlen, strideKV, y,
+-                    selectNum, kvYBlockNum, embed);
++                loadVTile(gB, gBlockTable, gSelectIdx, layoutB, 0, 0, firstKActual, nIdx, blockSize, kvSeqlen,
++                    kvStorageSeqlen, strideKV, y, selectNum, kvYBlockNum, embed);
+             }
+             loadPTile(gA, layoutA, 0, mL1Idx * L1TileShape::M, 0, mL1Actual, firstKActual);
+ 
+@@ -227,8 +230,8 @@
+                     uint32_t nextBuffer = nextKIdx % STAGES;
+                     uint32_t nextKOffset = nextKIdx * L1TileShape::K;
+                     uint32_t nextKActual = (nextKIdx < kL1Loop - 1) ? L1TileShape::K : (stackSeqTile - nextKOffset);
+-                    loadVTile(gB, gSelectIdx, layoutB, nextBuffer, nextKOffset, nextKActual, nIdx, blockSize, kvSeqlen,
+-                        strideKV, y, selectNum, kvYBlockNum, embed);
++                    loadVTile(gB, gBlockTable, gSelectIdx, layoutB, nextBuffer, nextKOffset, nextKActual, nIdx,
++                        blockSize, kvSeqlen, kvStorageSeqlen, strideKV, y, selectNum, kvYBlockNum, embed);
+                     loadPTile(gA, layoutA, nextBuffer, mL1Idx * L1TileShape::M, nextKOffset, mL1Actual, nextKActual);
+                 }
+ 
+@@ -304,10 +307,11 @@
+             uint32_t currentSelectYIdx = nBlockOffset / y;
+             uint32_t currentYoffset = nBlockOffset % y;
+             uint32_t currentYIdx = gSelectIdx.GetValue(currentSelectYIdx);
+-            uint32_t offsetInKV = currentYIdx * y + currentYoffset;
++            uint32_t physicalYIdx = PAGED_CACHE_FLAG_ ? gBlockTable.GetValue(currentYIdx) : currentYIdx;
++            uint32_t offsetInKV = physicalYIdx * y + currentYoffset;
+ 
+             while (processSize < kActual && currentSelectYIdx < selectNum && currentYIdx < kvYBlockNum &&
+-                offsetInKV < kvSeqlen) {
++                offsetInKV < kvStorageSeqlen) {
+                 uint32_t yAcutal =
+                     (currentSelectYIdx == selectNum - 1 && currentYIdx == kvYBlockNum - 1 && kvSeqlen % y != 0)
+                     ? (kvSeqlen - y * currentYIdx)
+@@ -337,7 +341,8 @@
+                     }
+                     currentYoffset = 0;
+                     currentYIdx = gSelectIdx.GetValue(currentSelectYIdx);
+-                    offsetInKV = currentYIdx * y;
++                    physicalYIdx = PAGED_CACHE_FLAG_ ? gBlockTable.GetValue(currentYIdx) : currentYIdx;
++                    offsetInKV = physicalYIdx * y;
+                 }
+             }
+         }
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_qk.hpp b/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_qk.hpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_qk.hpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_kernel/attn_infra/gemm/block/bsa_block_mmad_qk.hpp
+@@ -135,7 +135,7 @@
+         AscendC::GlobalTensor<ElementC> gC, AscendC::GlobalTensor<int32_t> gBlockTable,
+         AscendC::GlobalTensor<int32_t> gSelectIdx, LayoutA layoutA, LayoutB layoutB, LayoutC layoutC,
+         GemmCoord actualOriShape, uint32_t &nIdx, uint32_t &nLoop, uint32_t &blockSize, uint32_t strideKV, uint32_t &y,
+-        uint32_t &selectNum, uint32_t &kvYBlockNum, uint32_t &kvSeqlen) {
++        uint32_t &selectNum, uint32_t &kvYBlockNum, uint32_t &kvSeqlen, uint32_t &kvStorageSeqlen) {
+         uint32_t rowNum = actualOriShape[0];
+         uint32_t stackSeqTile = actualOriShape[1];
+         uint32_t embed = actualOriShape[2];
+@@ -169,12 +169,13 @@
+             uint32_t currentYoffset = nBlockOffset % y;
+ 
+             uint32_t currentYIdx = gSelectIdx.GetValue(currentSelectYIdx);
+-            uint32_t offsetInKV = currentYIdx * y + currentYoffset;
++            uint32_t physicalYIdx = PAGED_CACHE_FLAG_ ? gBlockTable.GetValue(currentYIdx) : currentYIdx;
++            uint32_t offsetInKV = physicalYIdx * y + currentYoffset;
+ 
+             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1KvPingPongFlag);
+ 
+             while (processSize < nActual && currentSelectYIdx < selectNum && currentYIdx < kvYBlockNum &&
+-                offsetInKV < kvSeqlen) {
++                offsetInKV < kvStorageSeqlen) {
+                 uint32_t yAcutal =
+                     (currentSelectYIdx == selectNum - 1 && currentYIdx == kvYBlockNum - 1 && kvSeqlen % y != 0)
+                     ? (kvSeqlen - y * currentYIdx)
+@@ -204,7 +205,8 @@
+                     }
+                     currentYoffset = 0;
+                     currentYIdx = gSelectIdx.GetValue(currentSelectYIdx);
+-                    offsetInKV = currentYIdx * y;
++                    physicalYIdx = PAGED_CACHE_FLAG_ ? gBlockTable.GetValue(currentYIdx) : currentYIdx;
++                    offsetInKV = physicalYIdx * y;
+                 }
+             }
+             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1KvPingPongFlag);
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention.cpp b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention.cpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention.cpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention.cpp
+@@ -43,6 +43,8 @@
+         TILING_KEY_IS(QF16_KVF16_TND_TND_NOCACHE_FLOATSM_NOMASK_BSA_TILING);
+         TILING_KEY_IS(QF16_KVF16_TND_TND_NOCACHE_HALFSM_NOMASK_BSA_TILING);
+         TILING_KEY_IS(QBF16_KVBF16_TND_TND_NOCACHE_FLOATSM_NOMASK_BSA_TILING);
++        TILING_KEY_IS(QF16_KVF16_TND_NPSD_CACHE_FLOATSM_NOMASK_BSA_TILING);
++        TILING_KEY_IS(QBF16_KVBF16_TND_NPSD_CACHE_FLOATSM_NOMASK_BSA_TILING);
+         TILING_KEY_IS(QF16_KVF16_BNSD_BNSD_NOCACHE_FLOATSM_NOMASK_BSA_TILING);
+         TILING_KEY_IS(QF16_KVF16_BNSD_BNSD_NOCACHE_HALFSM_NOMASK_BSA_TILING);
+         TILING_KEY_IS(QBF16_KVBF16_BNSD_BNSD_NOCACHE_FLOATSM_NOMASK_BSA_TILING);
+@@ -65,6 +67,14 @@
+         BlockSparse::EagleBlockSparseAttentionInfer<bfloat16_t, float, Epilogue::LseMode::NONE, 0, 0>(query, key, value,
+             blockSparseMask, mask, blockTable, attentionOut, actualSeqLengths, actualSeqLengthsKv, blockShape, user,
+             softmaxLse, tiling);
++#elif TILING_KEY_VAR == QF16_KVF16_TND_NPSD_CACHE_FLOATSM_NOMASK_BSA_TILING
++        BlockSparse::EagleBlockSparseAttentionInfer<half, float, Epilogue::LseMode::NONE, 0, 1, true>(query, key, value,
++            blockSparseMask, mask, blockTable, attentionOut, actualSeqLengths, actualSeqLengthsKv, blockShape, user,
++            softmaxLse, tiling);
++#elif TILING_KEY_VAR == QBF16_KVBF16_TND_NPSD_CACHE_FLOATSM_NOMASK_BSA_TILING
++        BlockSparse::EagleBlockSparseAttentionInfer<bfloat16_t, float, Epilogue::LseMode::NONE, 0, 1, true>(query, key,
++            value, blockSparseMask, mask, blockTable, attentionOut, actualSeqLengths, actualSeqLengthsKv, blockShape,
++            user, softmaxLse, tiling);
+ #elif TILING_KEY_VAR == QF16_KVF16_BNSD_BNSD_NOCACHE_FLOATSM_NOMASK_BSA_TILING
+         BlockSparse::EagleBlockSparseAttentionInfer<half, float, Epilogue::LseMode::NONE, 1, 1>(query, key, value,
+             blockSparseMask, mask, blockTable, attentionOut, actualSeqLengths, actualSeqLengthsKv, blockShape, user,
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_interface.cpp b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_interface.cpp
+--- a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_interface.cpp
++++ b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_interface.cpp
+@@ -41,7 +41,8 @@
+ template <typename InputDtype = half, typename SoftmaxDtype = float,
+     Epilogue::LseMode lseMode = Epilogue::LseMode::NONE,
+     uint32_t QueryLayout = 0, // 0=TND, 1=BNSD, 2=BSND
+-    uint32_t KvCacheLayout = 0> // 0=TND, 1=BNSD, 2=BSND
++    uint32_t KvCacheLayout = 0, // 0=TND, 1=BNSD, 2=BSND
++    bool PagedCache = false>
+ __global__ __aicore__ void EagleBlockSparseAttentionInfer(GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR blockSparseMask,
+     GM_ADDR mask, GM_ADDR blockTables, GM_ADDR o, GM_ADDR actualQseqlen, GM_ADDR actualKvseqlen, GM_ADDR blockShape,
+     GM_ADDR workspace, // S matrix (QK^T result)
+@@ -71,7 +72,7 @@
+     // Use sparse-specific dispatch policies
+     using L1TileShapeQK = GemmShape<Q_TILE_CEIL, 128, 128>;
+     using L0TileShapeQK = GemmShape<128, 128, 128>;
+-    using DispatchPolicyQK = Gemm::MmadAtlasA2SFAIQK<false, false>;
++    using DispatchPolicyQK = Gemm::MmadAtlasA2SFAIQK<PagedCache, false>;
+     using QType = Gemm::GemmType<ElementQ, LayoutQ>;
+     using KType = Gemm::GemmType<ElementK, LayoutK>;
+     using SType = Gemm::GemmType<ElementS, LayoutS>;
+@@ -83,7 +84,7 @@
+     using L1TileShapePV = GemmShape<128, 128, 256>;
+ #endif
+     using L0TileShapePV = GemmShape<128, 128, 128>;
+-    using DispatchPolicyPV = Gemm::MmadAtlasA2SFAIPV<false, false>;
++    using DispatchPolicyPV = Gemm::MmadAtlasA2SFAIPV<PagedCache, false>;
+     using PType = Gemm::GemmType<ElementP, LayoutP>;
+     using VType = Gemm::GemmType<ElementV, LayoutV>;
+     using OTmpType = Gemm::GemmType<ElementOTmp, LayoutOTmp>;
+@@ -103,7 +104,7 @@
+     // Kernel instantiation
+     using EagleBlockSparseAttentionKernelType =
+         EagleBlockSparseAttentionKernel<BlockMmadQK, BlockMmadPV, EpilogueOnlineSoftmax, EpilogueRescaleO,
+-            false, // PAGED_CACHE_FLAG
++            PagedCache, // PAGED_CACHE_FLAG
+             QueryLayout, // QUERY_LAYOUT
+             KvCacheLayout>; // KV_CACHE_LAYOUT
+     EagleBlockSparseAttentionKernelParams params{
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_regular_arch22.h b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_regular_arch22.h
+--- a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_regular_arch22.h
++++ b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_kernel_regular_arch22.h
+@@ -274,6 +274,7 @@
+         uint32_t firstQBlockNum = blockSparseAttentionTilingData->firstQBlockNum;
+         uint32_t maxQSeqlen = blockSparseAttentionTilingData->maxQSeqlen;
+         uint32_t maxKvSeqlen = blockSparseAttentionTilingData->maxKvSeqlen;
++        uint32_t kvStorageSeqlen = blockSparseAttentionTilingData->kvStorageSeqlen;
+         uint32_t useUniformQSeqlen = blockSparseAttentionTilingData->useUniformQSeqlen;
+         uint32_t useUniformKvSeqlen = blockSparseAttentionTilingData->useUniformKvSeqlen;
+ 
+@@ -398,7 +399,7 @@
+             // BNSD: [B, N, S, D]
+             // maxKvSeqlen is the third dimension (S) of value shape, set in tiling
+             strideKVB = static_cast<uint64_t>(kvHeads) * maxKvSeqlen * embed; // batch stride
+-            strideKVN = maxKvSeqlen * embed; // head stride
++            strideKVN = kvStorageSeqlen * embed; // head stride (physical bank for paged NPSD)
+             strideKVS = embed; // seq stride
+         } else {
+             // TND: [T, N, D]
+@@ -501,12 +502,29 @@
+ 
+             uint32_t curSelectIdx = curBatch * qHeads * maxQBlockNum + qHeadIdx * maxQBlockNum + qXIdx;
+             uint32_t curSelectNum = static_cast<uint32_t>(gSelectNumIdx.GetValue(curSelectIdx));
++            uint32_t kvYBlockNum = (kvSeqlen + qBlockY - 1) / qBlockY; // CeilDiv
++            uint64_t selectOffset = static_cast<uint64_t>(curSelectIdx) * maxKvBlockNum;
++            if constexpr (PAGED_CACHE_FLAG) {
++                // Mask compression emits sorted indices. Trim columns that are outside this job's logical KV.
++                if (curSelectNum > 0 &&
++                    static_cast<uint32_t>(gSelectIdx.GetValue(selectOffset + curSelectNum - 1)) >= kvYBlockNum) {
++                    uint32_t first = 0;
++                    uint32_t last = curSelectNum;
++                    while (first < last) {
++                        uint32_t middle = first + (last - first) / 2;
++                        if (static_cast<uint32_t>(gSelectIdx.GetValue(selectOffset + middle)) < kvYBlockNum) {
++                            first = middle + 1;
++                        } else {
++                            last = middle;
++                        }
++                    }
++                    curSelectNum = first;
++                }
++            }
+             if (curSelectNum == 0) {
+                 continue;
+             }
+-            uint32_t lastSelectIdx =
+-                static_cast<int32_t>(gSelectIdx.GetValue(curSelectIdx * maxKvBlockNum + curSelectNum - 1));
+-            uint32_t kvYBlockNum = (kvSeqlen + qBlockY - 1) / qBlockY; // CeilDiv
++            uint32_t lastSelectIdx = static_cast<uint32_t>(gSelectIdx.GetValue(selectOffset + curSelectNum - 1));
+             uint32_t curKvSeqLen = (lastSelectIdx == kvYBlockNum - 1 && kvSeqlen % qBlockY != 0)
+                 ? qBlockY * (curSelectNum - 1) + kvSeqlen % qBlockY
+                 : qBlockY * curSelectNum;
+@@ -606,7 +624,7 @@
+                     blockMmadQK(gQ[gmOffsetQ], gK[gmOffsetK], gS[gmOffsetS], gBlockTable[blockBOffset],
+                         gSelectIdx[curSelectIdx * maxKvBlockNum], layoutQTemp, layoutKTemp, layOutS, actualBlockShapeQK,
+                         kvSIdx, kvSLoopNumTotal, pagedBlockSize, actualStrideKVForQK, qBlockY, curSelectNum,
+-                        kvYBlockNum, kvSeqlen);
++                        kvYBlockNum, kvSeqlen, kvStorageSeqlen);
+                     NpuArch::Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(qkReady);
+ #endif
+ #ifdef __DAV_C220_VEC__
+@@ -646,7 +664,7 @@
+                     blockMmadPV(gP[gmOffsetP], gV[gmOffsetV], gOTmp[gmOffsetOTmp], gBlockTable[blockBOffset],
+                         gSelectIdx[curSelectIdx * maxKvBlockNum], layoutPTemp, layoutVTemp, layoutOTmp,
+                         actualBlockShapePV, nowkvSIdx, kvSLoopNumTotal, pagedBlockSize, kvSeqlen, actualStrideKVForPV,
+-                        blockStackNum, softmaxReady, qBlockY, curSelectNum, kvYBlockNum);
++                        blockStackNum, softmaxReady, qBlockY, curSelectNum, kvYBlockNum, kvStorageSeqlen);
+                     NpuArch::Arch::CrossCoreSetFlag<0x2, PIPE_FIX>(pvReady);
+ #endif
+ #ifdef __DAV_C220_VEC__
+diff --git a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_tilingkey.h b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_tilingkey.h
+--- a/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_tilingkey.h
++++ b/csrc/ops/eagle_block_sparse_attention/op_kernel/eagle_block_sparse_attention_tilingkey.h
+@@ -48,6 +48,10 @@
+ 
+ // BF16, Q=TND, KV=TND, No PagedCache, Float Softmax, No Mask
+ #define QBF16_KVBF16_TND_TND_NOCACHE_FLOATSM_NOMASK_BSA_TILING 9000000030022222
++
++// FP16/BF16, Q=TND, KV=head-contiguous NPSD physical block bank, PagedCache, Float Softmax, No Mask
++#define QF16_KVF16_TND_NPSD_CACHE_FLOATSM_NOMASK_BSA_TILING 9000000051000002
++#define QBF16_KVBF16_TND_NPSD_CACHE_FLOATSM_NOMASK_BSA_TILING 9000000051022222
+ 
+ // FP16, Q=BNSD, KV=BNSD, No PagedCache, Float Softmax, No Mask
+ #define QF16_KVF16_BNSD_BNSD_NOCACHE_FLOATSM_NOMASK_BSA_TILING 9000000050000003
+diff --git a/csrc/plugin/eagle_block_sparse_attention.cpp b/csrc/plugin/eagle_block_sparse_attention.cpp
+--- a/csrc/plugin/eagle_block_sparse_attention.cpp
++++ b/csrc/plugin/eagle_block_sparse_attention.cpp
+@@ -11,6 +11,8 @@
+  */
+ 
+ #include <torch/library.h>
++#include <c10/core/DeviceGuard.h>
++#include <algorithm>
+ 
+ #include "torch_npu/csrc/framework/utils/OpAdapter.h"
+ #include "torch_npu/csrc/core/npu/NPUFormat.h"
+@@ -25,28 +27,76 @@
+ constexpr int64_t MASK_TYPE = 0; // no attention mask
+ constexpr int64_t PRE_TOKENS = 2147483647; // full context window
+ constexpr int64_t NEXT_TOKENS = 2147483647;
+-} // namespace
+ 
+-std::tuple<at::Tensor, at::Tensor> eagle_block_sparse_attention_impl_npu(
+-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
+-    const c10::optional<at::Tensor> &block_sparse_mask, at::IntArrayRef block_shape, std::string q_input_layout,
+-    std::string kv_input_layout, int64_t num_key_value_heads, double scale_value, int64_t inner_precise,
++void ValidatePagedInputs(const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
++    const c10::optional<at::Tensor> &mask, const at::Tensor &blockTable, at::IntArrayRef qLengths,
++    at::IntArrayRef kvLengths, at::IntArrayRef blockShape, int64_t kvHeads) {
++    TORCH_CHECK(query.dim() == 3 && key.dim() == 3 && value.sizes() == key.sizes(),
++        "eagle_block_sparse_attention_paged requires TND Q and equal NPSD K/V shapes.");
++    TORCH_CHECK(query.scalar_type() == at::kHalf || query.scalar_type() == at::kBFloat16,
++        "eagle_block_sparse_attention_paged requires FP16 or BF16.");
++    TORCH_CHECK(key.scalar_type() == query.scalar_type() && value.scalar_type() == query.scalar_type(),
++        "eagle_block_sparse_attention_paged requires matching Q/K/V dtypes.");
++    TORCH_CHECK(query.size(2) == 128 && key.size(2) == 128 && key.size(1) > 0 && key.size(1) % 128 == 0,
++        "eagle_block_sparse_attention_paged requires D=128 and block-aligned physical KV storage.");
++    TORCH_CHECK(blockTable.dim() == 2 && blockTable.scalar_type() == at::kInt,
++        "eagle_block_sparse_attention_paged requires a 2D int32 block_table.");
++    TORCH_CHECK(key.size(0) > 0 && query.size(1) > 0 && query.size(1) % key.size(0) == 0 && kvHeads == key.size(0),
++        "eagle_block_sparse_attention_paged has incompatible query/KV heads.");
++    TORCH_CHECK(
++        query.device() == key.device() && query.device() == value.device() && query.device() == blockTable.device(),
++        "eagle_block_sparse_attention_paged requires one device.");
++    TORCH_CHECK(!qLengths.empty() && qLengths.size() == kvLengths.size() &&
++            blockTable.size(0) == static_cast<int64_t>(qLengths.size()),
++        "eagle_block_sparse_attention_paged requires one Q/KV length and block_table row per job.");
++    int64_t remainingQueries = query.size(0);
++    int64_t maxQBlocks = 0, maxKVBlocks = 0;
++    for (size_t job = 0; job < qLengths.size(); ++job) {
++        TORCH_CHECK(qLengths[job] > 0 && qLengths[job] <= remainingQueries && kvLengths[job] > 0,
++            "eagle_block_sparse_attention_paged requires positive logical lengths matching Q storage.");
++        remainingQueries -= qLengths[job];
++        maxQBlocks = std::max(maxQBlocks, (qLengths[job] - 1) / blockShape[0] + 1);
++        maxKVBlocks = std::max(maxKVBlocks, (kvLengths[job] - 1) / 128 + 1);
++        TORCH_CHECK((kvLengths[job] - 1) / 128 + 1 <= blockTable.size(1),
++            "eagle_block_sparse_attention_paged block_table cannot cover the logical KV length.");
++    }
++    TORCH_CHECK(remainingQueries == 0, "eagle_block_sparse_attention_paged Q lengths must sum to Q storage.");
++    if (mask.has_value()) {
++        TORCH_CHECK(mask->device() == query.device() && mask->scalar_type() == at::kChar,
++            "eagle_block_sparse_attention_paged mask must be int8 on the query NPU.");
++        TORCH_CHECK(mask->dim() == 4 && mask->size(0) == blockTable.size(0) && mask->size(1) == query.size(1) &&
++                mask->size(2) >= maxQBlocks && mask->size(3) >= maxKVBlocks,
++            "eagle_block_sparse_attention_paged mask has incompatible logical block geometry.");
++    }
++}
++
++void ValidatePageIndices(const at::Tensor &table, at::IntArrayRef lengths, int64_t physicalBlocks) {
++    TORCH_CHECK(table.dim() == 2 && table.scalar_type() == at::kInt &&
++            table.size(0) == static_cast<int64_t>(lengths.size()) && !lengths.empty(),
++        "eagle_block_sparse_attention_paged requires one int32 block_table row per job.");
++    // Validate active entries before device addressing. Padding entries are not accessed.
++    const auto hostTable = table.to(at::kCPU).contiguous();
++    const auto pages = hostTable.accessor<int32_t, 2>();
++    for (size_t job = 0; job < lengths.size(); ++job) {
++        TORCH_CHECK(lengths[job] > 0 && (lengths[job] - 1) / 128 + 1 <= table.size(1),
++            "eagle_block_sparse_attention_paged block_table cannot cover the logical KV length.");
++        for (int64_t block = 0; block < (lengths[job] - 1) / 128 + 1; ++block) {
++            TORCH_CHECK(pages[job][block] >= 0 && pages[job][block] < physicalBlocks,
++                "eagle_block_sparse_attention_paged block_table index is outside the physical KV bank.");
++        }
++    }
++}
++
++std::tuple<at::Tensor, at::Tensor> EagleBlockSparseAttention(const at::Tensor &query, const at::Tensor &key,
++    const at::Tensor &value, const c10::optional<at::Tensor> &block_sparse_mask,
++    const c10::optional<at::Tensor> &block_table, at::IntArrayRef block_shape, const std::string &q_input_layout,
++    const std::string &kv_input_layout, int64_t num_key_value_heads, double scale_value, int64_t inner_precise,
+     c10::OptionalIntArrayRef actual_seq_lengths, c10::OptionalIntArrayRef actual_seq_lengths_kv,
+-    int64_t softmax_lse_flag)
+-{
+-    TORCH_CHECK(q_input_layout == "TND" || q_input_layout == "BNSD",
+-        "eagle_block_sparse_attention: q_input_layout only supports 'TND' and 'BNSD', got ", q_input_layout);
+-    TORCH_CHECK(kv_input_layout == "TND" || kv_input_layout == "BNSD",
+-        "eagle_block_sparse_attention: kv_input_layout only supports 'TND' and 'BNSD', got ", kv_input_layout);
+-    TORCH_CHECK(q_input_layout == kv_input_layout,
+-        "eagle_block_sparse_attention: q_input_layout and kv_input_layout must be consistent.");
+-    TORCH_CHECK(q_input_layout != "TND" || (actual_seq_lengths.has_value() && actual_seq_lengths_kv.has_value()),
+-        "eagle_block_sparse_attention: actual_seq_lengths and actual_seq_lengths_kv are required for TND layout.");
+-
++    int64_t softmax_lse_flag) {
+     const char *qLayoutPtr = q_input_layout.c_str();
+     const char *kvLayoutPtr = kv_input_layout.c_str();
+ 
+-    // attenMaskOptional and blockTableOptional must be nullptr.
++    // No dense attention mask.
+     c10::optional<at::Tensor> nulltensor = c10::nullopt;
+ 
+     /* EXEC_NPU_CMD has ConvertType for c10::optional<at::IntArrayRef> only, not
+@@ -59,8 +109,7 @@
+         ? c10::optional<at::IntArrayRef>(actual_seq_lengths_kv.value())
+         : c10::nullopt;
+ 
+-    // blockSize=0: PagedAttention not supported.
+-    constexpr int64_t blockSize = 0;
++    int64_t blockSize = block_table.has_value() ? 128 : 0;
+ 
+     at::Tensor attentionOut =
+         at_npu::native::empty_with_format(query.sizes(), query.options(), at_npu::native::get_npu_format(query));
+@@ -83,10 +132,53 @@
+         block_shape,
+         optSeqLen, // nullptr when not set
+         optSeqLenKv, // nullptr when not set
+-        nulltensor, // blockTableOptional (nullptr)
+-        qLayoutPtr, kvLayoutPtr, num_key_value_heads, MASK_TYPE, scale_value, inner_precise, blockSize, PRE_TOKENS,
+-        NEXT_TOKENS, softmax_lse_flag, attentionOut,
++        block_table, qLayoutPtr, kvLayoutPtr, num_key_value_heads, MASK_TYPE, scale_value, inner_precise, blockSize,
++        PRE_TOKENS, NEXT_TOKENS, softmax_lse_flag, attentionOut,
+         softmaxLseOpt); // nullptr when flag=0
+ 
+     return std::make_tuple(attentionOut, softmaxLse);
+ }
++} // namespace
++
++std::tuple<at::Tensor, at::Tensor> eagle_block_sparse_attention_impl_npu(const at::Tensor &query, const at::Tensor &key,
++    const at::Tensor &value, const c10::optional<at::Tensor> &block_sparse_mask, at::IntArrayRef block_shape,
++    std::string q_input_layout, std::string kv_input_layout, int64_t num_key_value_heads, double scale_value,
++    int64_t inner_precise, c10::OptionalIntArrayRef actual_seq_lengths, c10::OptionalIntArrayRef actual_seq_lengths_kv,
++    int64_t softmax_lse_flag) {
++    TORCH_CHECK(q_input_layout == "TND" || q_input_layout == "BNSD",
++        "eagle_block_sparse_attention: q_input_layout only supports 'TND' and 'BNSD', got ", q_input_layout);
++    TORCH_CHECK(kv_input_layout == "TND" || kv_input_layout == "BNSD",
++        "eagle_block_sparse_attention: kv_input_layout only supports 'TND' and 'BNSD', got ", kv_input_layout);
++    TORCH_CHECK(q_input_layout == kv_input_layout,
++        "eagle_block_sparse_attention: q_input_layout and kv_input_layout must be consistent.");
++    TORCH_CHECK(q_input_layout != "TND" || (actual_seq_lengths.has_value() && actual_seq_lengths_kv.has_value()),
++        "eagle_block_sparse_attention: actual_seq_lengths and actual_seq_lengths_kv are required for TND layout.");
++
++    return EagleBlockSparseAttention(query, key, value, block_sparse_mask, c10::nullopt, block_shape, q_input_layout,
++        kv_input_layout, num_key_value_heads, scale_value, inner_precise, actual_seq_lengths, actual_seq_lengths_kv,
++        softmax_lse_flag);
++}
++
++std::tuple<at::Tensor, at::Tensor> eagle_block_sparse_attention_paged_impl_npu(const at::Tensor &query,
++    const at::Tensor &key, const at::Tensor &value, const c10::optional<at::Tensor> &block_sparse_mask,
++    const at::Tensor &block_table, at::IntArrayRef block_shape, std::string q_input_layout, std::string kv_input_layout,
++    int64_t num_key_value_heads, double scale_value, int64_t inner_precise, c10::OptionalIntArrayRef actual_seq_lengths,
++    c10::OptionalIntArrayRef actual_seq_lengths_kv, int64_t softmax_lse_flag) {
++    TORCH_CHECK(query.device().type() == c10::DeviceType::PrivateUse1,
++        "eagle_block_sparse_attention_paged query must be on NPU.");
++    const c10::DeviceGuard guard(query.device());
++    TORCH_CHECK(q_input_layout == "TND" && kv_input_layout == "NPSD",
++        "eagle_block_sparse_attention_paged requires q_input_layout='TND' and kv_input_layout='NPSD'.");
++    TORCH_CHECK(actual_seq_lengths.has_value() && actual_seq_lengths_kv.has_value(),
++        "eagle_block_sparse_attention_paged requires actual sequence lengths.");
++    TORCH_CHECK(block_shape.size() == 2 && block_shape[0] > 0 && block_shape[1] == 128,
++        "eagle_block_sparse_attention_paged requires a positive Q block size and KV block width128.");
++    TORCH_CHECK(inner_precise == 0 && softmax_lse_flag == 0,
++        "eagle_block_sparse_attention_paged requires inner_precise=0 and softmax_lse_flag=0.");
++    ValidatePagedInputs(query, key, value, block_sparse_mask, block_table, actual_seq_lengths.value(),
++        actual_seq_lengths_kv.value(), block_shape, num_key_value_heads);
++    ValidatePageIndices(block_table, actual_seq_lengths_kv.value(), key.size(1) / 128);
++    return EagleBlockSparseAttention(query, key, value, block_sparse_mask, block_table, block_shape, q_input_layout,
++        kv_input_layout, num_key_value_heads, scale_value, inner_precise, actual_seq_lengths, actual_seq_lengths_kv,
++        softmax_lse_flag);
++}
+diff --git a/csrc/plugin/eagle_block_sparse_attention.h b/csrc/plugin/eagle_block_sparse_attention.h
+--- a/csrc/plugin/eagle_block_sparse_attention.h
++++ b/csrc/plugin/eagle_block_sparse_attention.h
+@@ -21,11 +21,16 @@
+ // 910B FP16/BF16 block sparse attention via aclnnEagleBlockSparseAttention.
+ // Takes block_sparse_mask (int8). Supports TND and BNSD layouts.
+ // Returns (attention_out, softmax_lse).
+-std::tuple<at::Tensor, at::Tensor> eagle_block_sparse_attention_impl_npu(
+-    const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
+-    const c10::optional<at::Tensor> &block_sparse_mask, at::IntArrayRef block_shape, std::string q_input_layout,
+-    std::string kv_input_layout, int64_t num_key_value_heads, double scale_value, int64_t inner_precise,
+-    c10::OptionalIntArrayRef actual_seq_lengths, c10::OptionalIntArrayRef actual_seq_lengths_kv,
++std::tuple<at::Tensor, at::Tensor> eagle_block_sparse_attention_impl_npu(const at::Tensor &query, const at::Tensor &key,
++    const at::Tensor &value, const c10::optional<at::Tensor> &block_sparse_mask, at::IntArrayRef block_shape,
++    std::string q_input_layout, std::string kv_input_layout, int64_t num_key_value_heads, double scale_value,
++    int64_t inner_precise, c10::OptionalIntArrayRef actual_seq_lengths, c10::OptionalIntArrayRef actual_seq_lengths_kv,
+     int64_t softmax_lse_flag);
+ 
++std::tuple<at::Tensor, at::Tensor> eagle_block_sparse_attention_paged_impl_npu(const at::Tensor &query,
++    const at::Tensor &key, const at::Tensor &value, const c10::optional<at::Tensor> &block_sparse_mask,
++    const at::Tensor &block_table, at::IntArrayRef block_shape, std::string q_input_layout, std::string kv_input_layout,
++    int64_t num_key_value_heads, double scale_value, int64_t inner_precise, c10::OptionalIntArrayRef actual_seq_lengths,
++    c10::OptionalIntArrayRef actual_seq_lengths_kv, int64_t softmax_lse_flag);
++
+ #endif // EAGLE_BLOCK_SPARSE_ATTENTION_MINDIE_SD_IMPL_H
+diff --git a/csrc/plugin/register_ops.cpp b/csrc/plugin/register_ops.cpp
+--- a/csrc/plugin/register_ops.cpp
++++ b/csrc/plugin/register_ops.cpp
+@@ -102,6 +102,12 @@
+     m.def("eagle_block_sparse_attention(Tensor query, Tensor key, Tensor value, \
+         Tensor? block_sparse_mask=None, int[] block_shape=[128,128], \
+         str q_input_layout='BNSD', str kv_input_layout='BNSD', \
++        int num_key_value_heads=1, float scale_value=1.0, int inner_precise=0, \
++        int[]? actual_seq_lengths=None, int[]? actual_seq_lengths_kv=None, \
++        int softmax_lse_flag=0) -> (Tensor, Tensor)");
++    m.def("eagle_block_sparse_attention_paged(Tensor query, Tensor key, Tensor value, \
++        Tensor? block_sparse_mask, Tensor block_table, int[] block_shape=[128,128], \
++        str q_input_layout='TND', str kv_input_layout='NPSD', \
+         int num_key_value_heads=1, float scale_value=1.0, int inner_precise=0, \
+         int[]? actual_seq_lengths=None, int[]? actual_seq_lengths_kv=None, \
+         int softmax_lse_flag=0) -> (Tensor, Tensor)");
+@@ -202,6 +208,7 @@
+     m.impl("layernorm", &layernorm_mindie_sd_impl_npu);
+     m.impl("block_sparse_attention", &block_sparse_attention_impl_npu);
+     m.impl("eagle_block_sparse_attention", &eagle_block_sparse_attention_impl_npu);
++    m.impl("eagle_block_sparse_attention_paged", &eagle_block_sparse_attention_paged_impl_npu);
+     m.impl("eagle_quant_block_sparse_attention", &eagle_quant_block_sparse_attention_impl_npu);
+     m.impl("quant_flash_attn", &quant_flash_attn_impl_npu);
+     m.impl("quant_flash_attn_metadata", &quant_flash_attn_metadata_impl_npu);
+diff --git a/mindiesd/layers/_custom_ops.py b/mindiesd/layers/_custom_ops.py
+--- a/mindiesd/layers/_custom_ops.py
++++ b/mindiesd/layers/_custom_ops.py
+@@ -888,6 +888,87 @@
+     return attention_out, softmax_lse
+ 
+ 
++def eagle_block_sparse_attention_paged(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    block_sparse_mask: Optional[torch.Tensor],
++    block_table: torch.Tensor,
++    block_shape: Optional[List[int]] = None,
++    q_input_layout: str = "TND",
++    kv_input_layout: str = "NPSD",
++    num_key_value_heads: int = 1,
++    scale_value: float = 1.0,
++    inner_precise: int = 0,
++    actual_seq_lengths: Optional[List[int]] = None,
++    actual_seq_lengths_kv: Optional[List[int]] = None,
++    softmax_lse_flag: int = 0,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """TND queries over a shared head-contiguous KV bank with logical block IDs."""
++    return torch.ops.mindiesd.eagle_block_sparse_attention_paged(
++        query=query,
++        key=key,
++        value=value,
++        block_sparse_mask=block_sparse_mask,
++        block_table=block_table,
++        block_shape=[128, 128] if block_shape is None else block_shape,
++        q_input_layout=q_input_layout,
++        kv_input_layout=kv_input_layout,
++        num_key_value_heads=num_key_value_heads,
++        scale_value=scale_value,
++        inner_precise=inner_precise,
++        actual_seq_lengths=actual_seq_lengths,
++        actual_seq_lengths_kv=actual_seq_lengths_kv,
++        softmax_lse_flag=softmax_lse_flag,
++    )
++
++
++@register_ops.register_mindie_fake_op("eagle_block_sparse_attention_paged")
++def eagle_block_sparse_attention_paged_fake(
++    query: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    block_sparse_mask: Optional[torch.Tensor],
++    block_table: torch.Tensor,
++    block_shape: Optional[List[int]] = None,
++    q_input_layout: str = "TND",
++    kv_input_layout: str = "NPSD",
++    num_key_value_heads: int = 1,
++    scale_value: float = 1.0,
++    inner_precise: int = 0,
++    actual_seq_lengths: Optional[List[int]] = None,
++    actual_seq_lengths_kv: Optional[List[int]] = None,
++    softmax_lse_flag: int = 0,
++) -> Tuple[torch.Tensor, torch.Tensor]:
++    """Validate metadata without equating logical KV length to physical storage."""
++    torch._check(q_input_layout == "TND" and kv_input_layout == "NPSD")
++    torch._check(inner_precise == 0 and softmax_lse_flag == 0)
++    shape = [128, 128] if block_shape is None else block_shape
++    torch._check(len(shape) == 2 and shape[1] == 128 and shape[0] > 0)
++    torch._check(query.dim() == 3 and key.dim() == 3 and value.shape == key.shape)
++    torch._check(query.dtype in (torch.float16, torch.bfloat16) and key.dtype == value.dtype == query.dtype)
++    torch._check(query.shape[-1] == key.shape[-1] == 128)
++    torch._check(key.shape[1] > 0 and key.shape[1] % 128 == 0)
++    torch._check(key.shape[0] == num_key_value_heads and num_key_value_heads > 0)
++    torch._check(query.shape[1] > 0 and query.shape[1] % num_key_value_heads == 0)
++    torch._check(block_table.dim() == 2 and block_table.dtype == torch.int32)
++    torch._check(query.device == key.device == value.device == block_table.device)
++    torch._check(actual_seq_lengths is not None and actual_seq_lengths_kv is not None)
++    torch._check(len(actual_seq_lengths) > 0 and len(actual_seq_lengths) == len(actual_seq_lengths_kv))
++    torch._check(all(length > 0 for length in actual_seq_lengths + actual_seq_lengths_kv))
++    torch._check(sum(actual_seq_lengths) == query.shape[0])
++    torch._check(block_table.shape[0] == len(actual_seq_lengths))
++    torch._check(block_table.shape[1] >= max((length - 1) // 128 + 1 for length in actual_seq_lengths_kv))
++    if block_sparse_mask is not None:
++        torch._check(block_sparse_mask.device == query.device and block_sparse_mask.dtype == torch.int8)
++        torch._check(block_sparse_mask.dim() == 4)
++        torch._check(block_sparse_mask.shape[0] == len(actual_seq_lengths))
++        torch._check(block_sparse_mask.shape[1] == query.shape[1])
++        torch._check(block_sparse_mask.shape[2] >= max((length - 1) // shape[0] + 1 for length in actual_seq_lengths))
++        torch._check(block_sparse_mask.shape[3] >= max((length - 1) // 128 + 1 for length in actual_seq_lengths_kv))
++    return query.new_empty(query.shape), query.new_empty((*query.shape[:2], 1), dtype=torch.float32)
++
++
+ def eagle_quant_block_sparse_attention(
+     query: torch.Tensor,
+     key: torch.Tensor,
+diff --git a/tests/ops/eagle_block_sparse_attention/production.py b/tests/ops/eagle_block_sparse_attention/production.py
+new file mode 100644
+--- /dev/null
++++ b/tests/ops/eagle_block_sparse_attention/production.py
+@@ -0,0 +1,177 @@
++#!/usr/bin/env python
++# coding=utf-8
++# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
++# MindIE is licensed under Mulan PSL v2.
++# You can use this software according to the terms and conditions of the Mulan PSL v2.
++# You may obtain a copy of Mulan PSL v2 at:
++#          http://license.coscl.org.cn/MulanPSL2
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++# See the Mulan PSL v2 for more details.
++
++"""Compare the direct paged Eagle entry with pre-expanded TND KV inputs."""
++
++import argparse
++import hashlib
++import json
++from pathlib import Path
++import statistics
++import time
++
++import torch
++import torch_npu
++
++from tests.ops.device_support import init_test_device, require_support
++
++
++def measure(fn, samples, flush=None):
++    for _ in range(5):
++        fn()
++    times = []
++    for _ in range(samples):
++        if flush is not None:
++            flush.zero_()
++        torch.npu.synchronize()
++        start, stop = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
++        start.record()
++        clock = time.perf_counter()
++        output = fn()
++        stop.record()
++        stop.synchronize()
++        times.append({"call_ms": (time.perf_counter() - clock) * 1000, "event_ms": start.elapsed_time(stop)})
++        del output
++    return {"samples": times, "last5_mean_ms": statistics.mean(x["call_ms"] for x in times[-5:])}
++
++
++def bank_variant(data, cpu_table, lengths, mode):
++    """Change physical sharing while preserving each job's logical KV values."""
++    if mode == "recorded":
++        return
++    ids, physical, table = {}, [], torch.zeros_like(cpu_table)
++    for job, length in enumerate(lengths):
++        for block in range((length + 127) // 128):
++            source = int(cpu_table[job, block])
++            identity = ("shared", source) if mode == "mixed" and job < len(lengths) // 2 else (job, block)
++            if identity not in ids:
++                ids[identity] = len(physical)
++                physical.append(source)
++            table[job, block] = ids[identity]
++    key = data["key"]
++    index = torch.tensor(physical, device=key.device, dtype=torch.int64)
++    for name in ("key", "value"):
++        data[name] = data[name].view(key.shape[0], -1, 128, 128).index_select(1, index).reshape(key.shape[0], -1, 128)
++    data["block_table"] = table.to(key.device)
++
++
++def expand(bank, indices, lengths):
++    heads, _, dim = bank.shape
++    blocks = bank.view(heads, -1, 128, dim)
++    return torch.cat(
++        [
++            blocks.index_select(1, pages).permute(1, 2, 0, 3).contiguous().view(-1, heads, dim)[:length]
++            for pages, length in zip(indices, lengths)
++        ]
++    )
++
++
++def run(args):
++    import mindiesd  # Register native and Fake implementations before execution.
++
++    if require_support("eagle_block_sparse_attention") != "A2":
++        raise RuntimeError("Production paging validation is scoped to A2")
++    device = init_test_device()
++    torch.use_deterministic_algorithms(False)
++    source = torch.load(args.input, weights_only=True, map_location="cpu")
++    lengths = source["actual_seq_lengths_kv"]
++    fields = (
++        "query key value block_sparse_mask block_table block_shape "
++        "num_key_value_heads scale_value actual_seq_lengths actual_seq_lengths_kv"
++    ).split()
++    report = {
++        "input_sha256": hashlib.sha256(args.input.read_bytes()).hexdigest(),
++        "device": str(device),
++        "torch": torch.__version__,
++        "torch_npu": torch_npu.__version__,
++        "cases": [],
++        "status": "running",
++    }
++    args.output.parent.mkdir(parents=True, exist_ok=True)
++    for dtype in (torch.bfloat16, torch.float16):
++        data = {
++            name: value.to(device=device, dtype=dtype if name in ("query", "key", "value") else value.dtype)
++            if isinstance(value, torch.Tensor)
++            else value
++            for name, value in source.items()
++            if name in fields
++        }
++        indices = [
++            source["block_table"][row, : (length + 127) // 128].long().to(device) for row, length in enumerate(lengths)
++        ]
++        plain = {name: value for name, value in data.items() if name != "block_table"}
++        plain.update(
++            key=expand(data["key"], indices, lengths),
++            value=expand(data["value"], indices, lengths),
++            q_input_layout="TND",
++            kv_input_layout="TND",
++        )
++        bank_variant(data, source["block_table"], lengths, args.sharing)
++
++        def baseline(arguments=plain):
++            return torch.ops.mindiesd.eagle_block_sparse_attention(**arguments)[0]
++
++        def paged(arguments=data):
++            return torch.ops.mindiesd.eagle_block_sparse_attention_paged(**arguments)[0]
++
++        expected, actual = baseline(), paged()
++        torch.npu.synchronize()
++        exact = torch.equal(expected.view(torch.uint8), actual.view(torch.uint8))
++        if not exact:
++            raise AssertionError("Paged attention differs from the original logical KV expansion")
++        for _ in range(args.stability):
++            if not torch.equal(paged().view(torch.uint8), expected.view(torch.uint8)):
++                raise AssertionError("Paged output changed during repeated execution")
++        item = {
++            "dtype": str(dtype),
++            "query_shape": list(data["query"].shape),
++            "bank_shape": list(data["key"].shape),
++            "mask_shape": list(data["block_sparse_mask"].shape),
++            "sharing": args.sharing,
++            "logical_blocks": sum((length + 127) // 128 for length in lengths),
++            "physical_blocks": data["key"].shape[1] // 128,
++            "bitwise": exact,
++            "max_abs": (actual.float() - expected.float()).abs().max().item(),
++            "different_elements": torch.count_nonzero(actual.view(torch.int16) != expected.view(torch.int16)).item(),
++            "stable_iterations": args.stability,
++            "timing": {},
++        }
++        flush = torch.empty(args.flush_mb * 1024 * 1024, device=device, dtype=torch.uint8)
++        for cache, buffer in (("warm", None), ("cold", flush)):
++            item["timing"][cache] = [
++                {
++                    "baseline_pre": measure(baseline, args.samples, buffer),
++                    "paged": measure(paged, args.samples, buffer),
++                    "baseline_post": measure(baseline, args.samples, buffer),
++                }
++                for _ in range(args.rounds)
++            ]
++        report["cases"].append(item)
++        args.output.write_text(json.dumps(report, indent=2) + "\n")
++        print(json.dumps({name: value for name, value in item.items() if name != "timing"}), flush=True)
++    report["status"] = "passed"
++    args.output.write_text(json.dumps(report, indent=2) + "\n")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--input", type=Path, required=True)
++    parser.add_argument("--output", type=Path, required=True)
++    parser.add_argument("--stability", type=int, default=1000)
++    parser.add_argument("--samples", type=int, default=10)
++    parser.add_argument("--rounds", type=int, default=3)
++    parser.add_argument("--flush-mb", type=int, default=256)
++    parser.add_argument("--sharing", choices=("recorded", "mixed", "none"), default="recorded")
++    options = parser.parse_args()
++    if options.samples < 10 or options.rounds < 3 or options.stability < 1 or options.flush_mb < 1:
++        parser.error("Need at least 10 samples, 3 rounds, one stability iteration and a positive flush size")
++    run(options)
+diff --git a/tests/ops/eagle_block_sparse_attention/test_eagle_block_sparse_attention_paged.py b/tests/ops/eagle_block_sparse_attention/test_eagle_block_sparse_attention_paged.py
+new file mode 100644
+--- /dev/null
++++ b/tests/ops/eagle_block_sparse_attention/test_eagle_block_sparse_attention_paged.py
+@@ -0,0 +1,217 @@
++#!/usr/bin/env python
++# coding=utf-8
++# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
++# MindIE is licensed under Mulan PSL v2.
++# You can use this software according to the terms and conditions of the Mulan PSL v2.
++# You may obtain a copy of Mulan PSL v2 at:
++#          http://license.coscl.org.cn/MulanPSL2
++# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
++# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
++# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
++# See the Mulan PSL v2 for more details.
++
++"""Compare paged KV with explicit logical KV expansion on Ascend 910B."""
++
++import pytest
++import torch
++
++
++@pytest.fixture(scope="module", autouse=True)
++def _device():
++    import mindiesd
++    from tests.ops.device_support import init_test_device, require_support
++
++    if require_support("eagle_block_sparse_attention") != "A2":
++        pytest.skip("Paged regression is scoped to the validated A2 family")
++    init_test_device()
++
++
++def _case(dtype, tail, mapping, heads=7):
++    generator = torch.Generator().manual_seed(490)
++    dim, block = 128, 128
++    q_lengths = [257, 129] if tail else [128, 128]
++    lengths = [173, 259] if tail else [256, 256]
++    rows = [[0, 1], [0, 2, 3]] if tail else [[0, 1], [0, 2]]
++    if mapping == "reordered":
++        rows[0] = [1, 0]
++        rows[1][0] = 1
++    elif mapping == "repeated":
++        rows[0] = [1, 1]
++        rows[1][0] = 1
++    physical_blocks = 4 if tail else 3
++    key = torch.randn(heads, physical_blocks * block, dim, generator=generator, dtype=dtype)
++    value = torch.randn(heads, physical_blocks * block, dim, generator=generator, dtype=dtype)
++    query = torch.randn(sum(q_lengths), heads, dim, generator=generator, dtype=dtype)
++    width = max(map(len, rows))
++    table = torch.full((2, width), -1, dtype=torch.int32)
++    packed = [[], []]
++    for job, row in enumerate(rows):
++        table[job, : len(row)] = torch.tensor(row, dtype=torch.int32)
++        for index, bank in enumerate((key, value)):
++            data = torch.cat([bank[:, page * block : (page + 1) * block] for page in row], dim=1)
++            packed[index].append(data[:, : lengths[job]].permute(1, 0, 2).contiguous())
++    q_blocks = max((length + block - 1) // block for length in q_lengths)
++    mask = torch.zeros(2, heads, q_blocks, width, dtype=torch.int8)
++    for job, (q_length, row) in enumerate(zip(q_lengths, rows)):
++        count = (q_length + block - 1) // block
++        mask[job, :, :count, : len(row)] = torch.randint(
++            0, 2, (heads, count, len(row)), generator=generator, dtype=torch.int8
++        )
++        mask[job, :, :count, 0] = 1
++    args = dict(
++        query=query.npu(),
++        key=key.npu(),
++        value=value.npu(),
++        block_sparse_mask=mask.npu(),
++        block_table=table.npu(),
++        block_shape=[128, 128],
++        num_key_value_heads=heads,
++        scale_value=dim**-0.5,
++        actual_seq_lengths=q_lengths,
++        actual_seq_lengths_kv=lengths,
++    )
++    return args, [torch.cat(parts).npu() for parts in packed]
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++@pytest.mark.parametrize("tail", [False, True])
++@pytest.mark.parametrize("mapping", ["shared", "reordered", "repeated"])
++def test_paged_matches_logical_expansion(dtype, tail, mapping):
++    from mindiesd.layers._custom_ops import eagle_block_sparse_attention, eagle_block_sparse_attention_paged
++
++    args, (key, value) = _case(dtype, tail, mapping)
++    baseline = {name: tensor for name, tensor in args.items() if name != "block_table"}
++    baseline.update(key=key, value=value, q_input_layout="TND", kv_input_layout="TND")
++    expected = eagle_block_sparse_attention(**baseline)[0]
++    actual = eagle_block_sparse_attention_paged(**args)[0]
++    torch.npu.synchronize()
++    assert torch.equal(actual, expected)
++    for _ in range(2):
++        assert torch.equal(eagle_block_sparse_attention_paged(**args)[0], actual)
++
++
++@pytest.mark.parametrize("bad_page", [-1, 3])
++def test_reject_invalid_active_page(bad_page):
++    from mindiesd.layers._custom_ops import eagle_block_sparse_attention_paged
++
++    args, _ = _case(torch.bfloat16, False, "shared")
++    args["block_table"][0, 0] = bad_page
++    with pytest.raises(RuntimeError, match="block_table.*physical"):
++        eagle_block_sparse_attention_paged(**args)
++
++
++@pytest.mark.parametrize(
++    "changes",
++    [
++        {"block_shape": [128, 64]},
++        {"inner_precise": 1},
++        {"softmax_lse_flag": 1},
++        {"actual_seq_lengths_kv": [256]},
++        {"actual_seq_lengths_kv": [256, 513]},
++    ],
++)
++def test_native_rejects_unsupported_metadata(changes):
++    from mindiesd.layers._custom_ops import eagle_block_sparse_attention_paged
++
++    args, _ = _case(torch.bfloat16, False, "shared")
++    args.update(changes)
++    with pytest.raises(RuntimeError):
++        eagle_block_sparse_attention_paged(**args)
++
++
++def test_fake_registration():
++    from torch._subclasses.fake_tensor import FakeTensorMode
++
++    args, _ = _case(torch.bfloat16, False, "shared")
++    with FakeTensorMode() as mode:
++        fake_args = {
++            name: mode.from_tensor(value) if isinstance(value, torch.Tensor) else value for name, value in args.items()
++        }
++        output, lse = torch.ops.mindiesd.eagle_block_sparse_attention_paged(**fake_args)
++        assert output.shape == (256, 7, 128) and output.dtype == torch.bfloat16
++        assert lse.shape == (256, 7, 1) and lse.dtype == torch.float32
++
++
++@pytest.mark.parametrize(
++    "fault", ["query_cpu", "mask_cpu", "mask_float", "mask_rank", "mask_shape", "heads", "rank", "dtype", "zero_q"]
++)
++def test_native_tensor_contract(fault):
++    args, _ = _case(torch.bfloat16, False, "shared")
++    if fault == "query_cpu":
++        for name in ("query", "key", "value", "block_table"):
++            args[name] = args[name].cpu()
++    elif fault == "mask_cpu":
++        args["block_sparse_mask"] = args["block_sparse_mask"].cpu()
++    elif fault == "mask_float":
++        args["block_sparse_mask"] = args["block_sparse_mask"].float()
++    elif fault == "mask_rank":
++        args["block_sparse_mask"] = args["block_sparse_mask"].flatten()
++    elif fault == "mask_shape":
++        args["block_sparse_mask"] = args["block_sparse_mask"][:, :, :, :1]
++    elif fault == "heads":
++        args["num_key_value_heads"] = 1
++    elif fault == "rank":
++        args["query"] = args["query"].unsqueeze(0)
++    elif fault == "dtype":
++        args["value"] = args["value"].float()
++    else:
++        args["actual_seq_lengths"] = [0, 256]
++    with pytest.raises(RuntimeError):
++        torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)
++
++
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_paged_independent_cpu_golden(dtype):
++    from tests.ops.eagle_block_sparse_attention.eagle_block_sparse_attention_accuracy_common import (
++        cpu_block_sparse_attention_golden,
++        check_mixed_tolerance,
++        cosine_metrics,
++        collect_gate_failures,
++    )
++
++    args, (key, value) = _case(dtype, True, "reordered")
++    output = torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)[0]
++    expected, q_start, k_start = [], 0, 0
++    for job, (qlen, klen) in enumerate(zip(args["actual_seq_lengths"], args["actual_seq_lengths_kv"])):
++        q = args["query"][q_start : q_start + qlen].cpu().transpose(0, 1).unsqueeze(0)
++        k = key[k_start : k_start + klen].cpu().transpose(0, 1).unsqueeze(0)
++        v = value[k_start : k_start + klen].cpu().transpose(0, 1).unsqueeze(0)
++        mask = args["block_sparse_mask"][job : job + 1, :, : (qlen + 127) // 128, : (klen + 127) // 128].cpu()
++        expected.append(
++            cpu_block_sparse_attention_golden(q, k, v, mask, [128, 128], 128**-0.5).squeeze(0).transpose(0, 1)
++        )
++        q_start += qlen
++        k_start += klen
++    expected = torch.cat(expected)
++    assert not collect_gate_failures(cosine_metrics(expected, output), check_mixed_tolerance(output, expected, dtype))
++
++
++@pytest.mark.parametrize("heads", [1, 3, 7])
++@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
++def test_noncontiguous_views(heads, dtype):
++    args, _ = _case(dtype, True, "reordered", heads=heads)
++    expected = torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)[0]
++    for name in ("query", "key", "value", "block_table", "block_sparse_mask"):
++        args[name] = torch.stack((args[name], args[name]), dim=-1)[..., 0]
++        assert not args[name].is_contiguous()
++    assert torch.equal(torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)[0], expected)
++
++
++def test_empty_queries_are_rejected():
++    args, _ = _case(torch.bfloat16, False, "shared")
++    args["query"] = args["query"][:0]
++    args["actual_seq_lengths"] = [0, 0]
++    with pytest.raises(RuntimeError, match="positive"):
++        torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)
++
++
++def test_checked_device_guard():
++    if torch.npu.device_count() < 2:
++        pytest.skip("Two allocated visible devices are needed for the guard test")
++    args, _ = _case(torch.bfloat16, False, "shared")
++    expected = torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)[0]
++    other = (args["query"].device.index + 1) % torch.npu.device_count()
++    with torch.npu.device(other):
++        actual = torch.ops.mindiesd.eagle_block_sparse_attention_paged(**args)[0]
++        assert torch.equal(actual, expected)
++        assert torch.npu.current_device() == other

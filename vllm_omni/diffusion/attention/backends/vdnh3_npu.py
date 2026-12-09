@@ -5,13 +5,12 @@
 import atexit
 import json
 import math
+import os
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache, partial
-
-import os
 
 import torch
 import torch.nn.functional as F
@@ -36,6 +35,11 @@ from vllm_omni.diffusion.attention.ops.vdn_eagle_preprocess import (
     eagle_select_mask,
     pack_eagle_qkv,
     plan_eagle_preprocess,
+)
+from vllm_omni.diffusion.attention.ops.vdn_eagle_rf import (
+    eagle_rf_jobs,
+    triton_eagle_grouped_score,
+    triton_eagle_select,
 )
 
 logger = init_logger(__name__)
@@ -246,14 +250,33 @@ def _eagle_preprocess_masks(
     q_packed, k_bank, plan, scale, sparsity, mask_stats, *, kv_head_major=False, gather_once=False
 ):
     q_pool, k_pool = eagle_pool_blocks(q_packed, k_bank, plan.q_records, plan.k_records, kv_head_major)
-    score_key_pages = plan.score_key_pages if gather_once else None
-    scores = eagle_grouped_score(
-        q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements, score_key_pages
-    )
     heads = q_packed.shape[1]
-    masks, counts = eagle_select_mask(
-        scores, plan.protection, plan.groups, heads, sparsity, return_counts=mask_stats, full_groups=plan.full_groups
-    )
+    fused_score = os.getenv("H3_VDN_EAGLE_RF_GROUPED_SCORE") == "1"
+    fused_select = os.getenv("H3_VDN_EAGLE_RF_SELECT") == "1"
+    supported = (fused_score or fused_select) and eagle_preprocess_npu_supported(q_pool, k_pool, k_pool)
+
+    if supported and fused_score:
+        jobs = eagle_rf_jobs(
+            tuple(plan.groups), tuple(plan.full_groups), plan.protection.size(0), sparsity, q_pool.device
+        )
+        scores = triton_eagle_grouped_score(q_pool, k_pool, plan, jobs, scale)
+    else:
+        score_key_pages = plan.score_key_pages if gather_once else None
+        scores = eagle_grouped_score(
+            q_pool, k_pool, plan.block_table, plan.groups, scale, plan.score_elements, score_key_pages
+        )
+    if supported and fused_select:
+        masks, counts = triton_eagle_select(scores, plan, heads, sparsity, mask_stats)
+    else:
+        masks, counts = eagle_select_mask(
+            scores,
+            plan.protection,
+            plan.groups,
+            heads,
+            sparsity,
+            return_counts=mask_stats,
+            full_groups=plan.full_groups,
+        )
     if counts is not None:
         kept = counts.sum().item()
         full_cells = sum(count * qb * kb for _, count, qb, kb in zip(*(iter(plan.full_groups),) * 4, strict=True))
